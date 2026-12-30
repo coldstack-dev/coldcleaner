@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import hosts, reclaim
+from . import hosts, protect, reclaim, rules
 
 MINIMUM_PYTHON = (3, 14)
 
@@ -14,7 +14,8 @@ def reason(exc):
     if isinstance(exc, subprocess.CalledProcessError):
         output = (exc.stderr or exc.stdout or b'').decode(errors='replace').strip().splitlines()
         return output[-1] if output else f'exit {exc.returncode}'
-    return str(exc) or type(exc).__name__
+    lines = str(exc).strip().splitlines()
+    return lines[-1] if lines else type(exc).__name__
 
 
 def python(version=sys.version_info):
@@ -37,11 +38,13 @@ def zstd():
 
 
 def gh_auth():
-    result = hosts.controller(['gh', 'auth', 'status'], check=False, timeout=60)
+    result = hosts.controller(['gh', 'auth', 'status'], check=False, timeout=60,
+                              env=dict(os.environ, GH_TELEMETRY='false'))
     if result.returncode == 0:
         return True, 'gh auth status OK'
-    lines = (result.stderr + result.stdout).decode(errors='replace').strip().splitlines()
-    return False, lines[-1].strip() if lines else f'gh auth status exited {result.returncode}'
+    if b'not logged into any GitHub hosts' in result.stderr:
+        return False, 'You are not logged into any GitHub hosts. To log in, run: gh auth login'
+    return False, f'gh auth status exited {result.returncode}. Check GitHub access on the controller.'
 
 
 def writable(path):
@@ -55,14 +58,42 @@ def writable(path):
     return True, str(path) if target == Path(path) else f'{path} (will be created in {target})'
 
 
+def archive_storage(config, chosen_hosts):
+    path = config['nas_root']
+    live = config['live'] if config.get('archive_before_delete', 'on') != 'off' else []
+    agents = any(rules.agent_tier(config, host, tier) for host in chosen_hosts for tier in rules.AGENT_TIERS)
+    if (live or agents) and not Path(path).is_dir():
+        return False, f'{path}: mount the archive and verify the directory is accessible'
+    archiving = {'worktree', 'clone', 'archive'}.intersection(live)
+    ssh_hosts = [host.name for host in chosen_hosts if host.ssh is not None]
+    if archiving and ssh_hosts and config.get('local_archive_mount'):
+        return False, f'{", ".join(ssh_hosts)}: {reclaim.LOCAL_ARCHIVE_ONLY}'
+    if agents or (live if os.name == 'nt' else archiving):
+        reclaim.check_nas(path, config.get('local_archive_mount'))
+    return writable(path)
+
+
 def reach(host):
     hosts.run(host, 'exit 0', timeout=60)
     return True, f'ssh {host.ssh}' if host.ssh else 'local shell'
 
 
 def inventory(host):
-    found = reclaim.probe(host, 'activity')
+    found = reclaim.probe(host, 'activity', references_only=True)
     return True, f"{len(found['references'])} process references readable"
+
+
+def scheduler(host):
+    found = protect.collect(host)
+    if found.errors:
+        return False, ' '.join('; '.join(found.errors).split())
+    return True, f'{len(found.paths)} scheduler path references readable'
+
+
+def open_files(host):
+    path = '/coldcleaner-doctor'
+    problem = protect.Protection(host, '', set(), []).batch([path], open_files='only')[path]
+    return not problem, problem or 'lsof inventory readable'
 
 
 def outcome(check, *args):
@@ -79,13 +110,17 @@ def checks(config, chosen_hosts):
     yield 'git', outcome(tool, 'git')
     yield 'gh auth', outcome(gh_auth)
     if 'nas_root' in config:
-        yield 'nas_root', outcome(writable, config['nas_root'])
+        yield 'nas_root', outcome(archive_storage, config, chosen_hosts)
     yield 'report_dir', outcome(writable, config['report_dir'])
     for host in chosen_hosts:
         reachable = outcome(reach, host)
         yield f'{host.name} reach', reachable
-        yield f'{host.name} process inventory', (outcome(inventory, host) if reachable[0]
-                                                 else (False, 'not checked: host unreachable'))
+        needed = [('process inventory', inventory), ('scheduler inventory', scheduler)]
+        if host.kind == 'posix':
+            needed.append(('open files', open_files))
+        for name, check in needed:
+            yield f'{host.name} {name}', (outcome(check, host) if reachable[0]
+                                          else (False, 'not checked: host unreachable'))
 
 
 def main(config, chosen_hosts):

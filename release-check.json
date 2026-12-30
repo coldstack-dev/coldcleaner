@@ -1,4 +1,82 @@
 {
+  "exclude": [
+    ".cargo/",
+    "Cargo.toml/",
+    "Cargo.lock/",
+    "vendor/",
+    ".fleet/README.md",
+    ".fleet/release-check.sh",
+    "benchmarks/",
+    "briefs/",
+    "coldbox.toml/",
+    "docs/audit-opus-20261029.md",
+    "docs/export-proof.md",
+    "docs/live-apply-checklist.md",
+    "docs/live-apply-proof.md",
+    "docs/north-star.md",
+    "docs/public-export.md",
+    "docs/server-disk-plan.md",
+    "docs/site-entry.md",
+    "docs/verification/",
+    "fleet/",
+    "rust/tests/rules_parity.py",
+    "scripts/",
+    "systemd/",
+    "windows/verify_local.py",
+    "tests/coldvault_acceptance.py",
+    "tests/fixtures/metrics/",
+    "tests/test_actions_log.py",
+    "tests/test_apply_summary.py",
+    "tests/test_attention.py",
+    "tests/test_attention_note.py",
+    "tests/test_check_rules.py",
+    "tests/test_check_rules_summary.py",
+    "tests/test_cli_help.py",
+    "tests/test_coldfix_lesson_074bbea1ef5a.py",
+    "tests/test_coldfix_lesson_60f6016bbfa3.py",
+    "tests/test_coldfix_lesson_6de163cb4369.py",
+    "tests/test_coldfix_lesson_6f083f1bdaf0.py",
+    "tests/test_coldfix_lesson_80cde7dd22db.py",
+    "tests/test_coldfix_lesson_d71c33c2b958.py",
+    "tests/test_deploy.py",
+    "tests/test_deployed_rules.py",
+    "tests/test_e2e_dogfood.py",
+    "tests/test_export_links.py",
+    "tests/test_export_selftest.py",
+    "tests/test_failure_reasons.py",
+    "tests/test_fleet_preview.py",
+    "tests/test_fleet_verify.py",
+    "tests/test_live_checklist.py",
+    "tests/test_local_policy.py",
+    "tests/test_manual_notes.py",
+    "tests/test_metrics.py",
+    "tests/test_outside_git.py",
+    "tests/test_preservation.py",
+    "tests/test_probe_python39.py",
+    "tests/test_public_export.py",
+    "tests/test_public_safe_defaults.py",
+    "tests/test_python_version.py",
+    "tests/test_readme_cli.py",
+    "tests/test_readme_strangers.py",
+    "tests/test_release_gate.py",
+    "tests/test_report_retention.py",
+    "tests/test_restore_destination.py",
+    "tests/test_restore_drill.py",
+    "tests/test_restore_guidance.py",
+    "tests/test_rollout_hosts.py",
+    "tests/test_rules.py",
+    "tests/test_rules_error_commands.py",
+    "tests/test_rules_output_coverage.py",
+    "tests/test_scan_progress.py",
+    "tests/test_service_unit.py",
+    "tests/test_setup.py",
+    "tests/test_status_alert.py",
+    "tests/test_status_report.py",
+    "tests/test_status_rules_cli.py",
+    "tests/test_store_lookup_messages.py",
+    "tests/test_tmp_safety.py",
+    "tests/test_workflow_runners.py"
+  ],
   "quickstart": [
     {
       "file": "docs/reference.md",
@@ -27,314 +105,245 @@
       "role": "tests",
       "argv": [
         "python3",
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
-        "tests",
-        "-v"
+        "-B",
+        ".fleet/verify.py"
       ]
     },
     {
       "role": "lint",
-      "argv": ["shellcheck", ".fleet/verify.sh"]
+      "argv": [
+        "shellcheck",
+        ".fleet/verify.sh"
+      ]
     }
   ],
-  "verify_tools": ["shellcheck"],
+  "verify_tools": [
+    "shellcheck"
+  ],
+  "dependency_licenses": {
+    "cargo:adler2@2.0.1": {
+      "spdx": "0BSD OR MIT OR Apache-2.0"
+    },
+    "cargo:adler32furious@0.1.2": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:bitflags@2.13.2": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:block-buffer@0.10.4": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:cc@1.16.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:cfg-if@1.0.5": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:cpufeatures@0.2.17": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:crc32fast@1.5.6": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:crypto-common@0.1.7": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:csv-core@0.1.13": {
+      "spdx": "Unlicense OR MIT"
+    },
+    "cargo:csv@1.4.0": {
+      "spdx": "Unlicense OR MIT"
+    },
+    "cargo:deranged@0.5.9": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:digest@0.10.7": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:equivalent@1.0.3": {
+      "spdx": "Apache-2.0 OR MIT"
+    },
+    "cargo:fallible-iterator@0.3.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:fallible-streaming-iterator@0.1.9": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:filetime@0.2.30": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:find-msvc-tools@0.1.18": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:flate2@1.2.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:foldhash@0.1.5": {
+      "spdx": "Zlib"
+    },
+    "cargo:generic-array@0.14.7": {
+      "spdx": "MIT"
+    },
+    "cargo:glob@0.3.4": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:hashbrown@0.15.5": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:hashbrown@0.17.2": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:hashlink@0.10.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:indexmap@2.15.0": {
+      "spdx": "Apache-2.0 OR MIT"
+    },
+    "cargo:itoa@1.0.19": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:libc@0.2.192": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:libsqlite3-sys@0.35.0": {
+      "spdx": "MIT"
+    },
+    "cargo:memchr@2.8.4": {
+      "spdx": "Unlicense OR MIT"
+    },
+    "cargo:miniz_oxide@0.9.1": {
+      "spdx": "MIT OR Zlib OR Apache-2.0"
+    },
+    "cargo:num-conv@0.2.2": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:pkg-config@0.3.34": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:powerfmt@0.2.1": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:proc-macro2@1.0.113": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:quote@1.0.47": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:rusqlite@0.37.0": {
+      "spdx": "MIT"
+    },
+    "cargo:ruzstd@0.9.1": {
+      "spdx": "MIT"
+    },
+    "cargo:ryu@1.0.23": {
+      "spdx": "Apache-2.0 OR BSL-1.0"
+    },
+    "cargo:serde@1.0.230": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:serde_core@1.0.230": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:serde_derive@1.0.230": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:serde_json@1.0.157": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:serde_spanned@1.1.3": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:sha2@0.10.9": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:shlex@2.0.1": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:simd-adler32@0.3.10": {
+      "spdx": "MIT"
+    },
+    "cargo:sirocco@0.4.3": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:smallvec@1.16.7": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:syn@3.0.12": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:tar@0.4.47": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:time-core@0.1.9": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:time-macros@0.2.32": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:time@0.3.55": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:toml@0.9.12+spec-1.1.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:toml_datetime@0.7.5+spec-1.1.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:toml_parser@1.1.7+spec-1.1.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:toml_writer@1.2.0+spec-1.1.0": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:twox-hash@2.1.5": {
+      "spdx": "MIT"
+    },
+    "cargo:typenum@1.20.1": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:unicode-ident@1.0.27": {
+      "spdx": "(MIT OR Apache-2.0) AND Unicode-3.0"
+    },
+    "cargo:vcpkg@0.2.15": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:version_check@0.9.5": {
+      "spdx": "MIT OR Apache-2.0"
+    },
+    "cargo:winnow@0.7.15": {
+      "spdx": "MIT"
+    },
+    "cargo:winnow@1.0.5": {
+      "spdx": "MIT"
+    },
+    "cargo:zlib-rs@0.6.10": {
+      "spdx": "Zlib"
+    },
+    "cargo:zmij@1.0.23": {
+      "spdx": "MIT"
+    }
+  },
   "approvals": [
     {
       "scope": "tree",
-      "kind": "email",
-      "path": "coldcleaner/reclaim.py",
-      "fingerprint": "3de132cd98be7bf2",
-      "reason": "Public Git SSH URL syntax with the fixed git user, not a personal identity."
+      "kind": "export-path-review",
+      "path": "AGENTS.md",
+      "source_sha256": "98eef445e4e061adcb58ec82704617416952526f7cdb35d923e5a86c43f9f97c",
+      "reason": "Reviewed public Coldcleaner agent guide; documents dry-run defaults, install, doctor/check-rules/reclaim/reflink commands, exit codes, and approval rules with no private paths or secrets."
     },
     {
       "scope": "tree",
-      "kind": "ipv6",
-      "path": "coldcleaner/reclaim_probe.py",
-      "fingerprint": "71546855d6279ef7",
-      "reason": "NTFS alternate data stream name, not an IP address."
+      "kind": "cargo-source-declarations-review",
+      "path": "rust/Cargo.toml",
+      "fingerprint": "751a512ac79865c2",
+      "reason": "Reviewed exact sanitized public_export.py source tree, rust/Cargo.toml (12 direct dependencies, no build script, no path/git deps or vendored files), rust/Cargo.lock (67 crates.io packages pinned by version and SHA-256 checksum), and all 67 dependency_licenses declarations."
     },
     {
       "scope": "tree",
-      "kind": "internal-host",
-      "path": "rules.example.toml",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "tree",
-      "kind": "internal-host",
-      "path": "rules.toml",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "tree",
-      "kind": "internal-host",
-      "path": "tests/test_hosts.py",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "c033a7efb16d867f",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "1f19107742728ff8",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "ed9203c8078e4c6b",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "66ae9804fdfebde9",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "email",
-      "path": "coldcleaner/reclaim.py",
-      "fingerprint": "3de132cd98be7bf2",
-      "reason": "Public Git SSH URL syntax with the fixed git user, not a personal identity."
-    },
-    {
-      "scope": "history",
-      "kind": "ipv6",
-      "path": "coldcleaner/reclaim_probe.py",
-      "fingerprint": "71546855d6279ef7",
-      "reason": "NTFS alternate data stream name, not an IP address."
-    },
-    {
-      "scope": "history",
-      "kind": "internal-host",
-      "path": "rules.example.toml",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "history",
-      "kind": "internal-host",
-      "path": "rules.toml",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "history",
-      "kind": "internal-host",
-      "path": "tests/test_hosts.py",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "c033a7efb16d867f",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "1f19107742728ff8",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "ed9203c8078e4c6b",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "66ae9804fdfebde9",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "internal-host",
-      "path": "README.md",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "e1bf92542b227512",
-      "reason": "Generic placeholder macOS home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "internal-host",
-      "path": "README.md",
-      "fingerprint": "95a40ca5edbce963",
-      "reason": "The generic host name local used by the example configuration, not a private machine."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "e1bf92542b227512",
-      "reason": "Generic placeholder macOS home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_core.py",
-      "fingerprint": "b98d692c4574a80e",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_core.py",
-      "fingerprint": "1f3f523579ba76db",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_core.py",
-      "fingerprint": "8d6b26862863e91a",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_integration.py",
-      "fingerprint": "6600e9264f9f11ce",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "8d6b26862863e91a",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "b98d692c4574a80e",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "tree",
-      "kind": "email",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "3de132cd98be7bf2",
-      "reason": "Public Git SSH URL syntax with the fixed git user, not a personal identity."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_core.py",
-      "fingerprint": "b98d692c4574a80e",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_core.py",
-      "fingerprint": "1f3f523579ba76db",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_core.py",
-      "fingerprint": "8d6b26862863e91a",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_integration.py",
-      "fingerprint": "6600e9264f9f11ce",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "8d6b26862863e91a",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "home-path",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "b98d692c4574a80e",
-      "reason": "Generic placeholder home path in a test fixture, not a real account."
-    },
-    {
-      "scope": "history",
-      "kind": "email",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "3de132cd98be7bf2",
-      "reason": "Public Git SSH URL syntax with the fixed git user, not a personal identity."
-    },
-    {
-      "scope": "tree",
-      "kind": "manual-review",
-      "path": ".github/workflows/verify.yml",
-      "fingerprint": "138dada3b6f74cbc",
-      "reason": "Reviewed read-only Coldbox job with same-repository pull request guard and no persisted checkout credential."
-    },
-    {
-      "scope": "tree",
-      "kind": "email",
-      "path": "tests/test_core.py",
-      "fingerprint": "6c56c3de95f09c47",
-      "reason": "A systemd template unit instance name in a test fixture, not an email address."
-    },
-    {
-      "scope": "tree",
-      "kind": "email",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "e4962f40f9a736a1",
-      "reason": "A fake Git SSH remote on the reserved .invalid domain in a test fixture, not a personal identity."
-    },
-    {
-      "scope": "history",
-      "kind": "manual-review",
-      "path": ".github/workflows/verify.yml",
-      "fingerprint": "138dada3b6f74cbc",
-      "reason": "Reviewed read-only Coldbox job with same-repository pull request guard and no persisted checkout credential."
-    },
-    {
-      "scope": "history",
-      "kind": "email",
-      "path": "tests/test_core.py",
-      "fingerprint": "6c56c3de95f09c47",
-      "reason": "A systemd template unit instance name in a test fixture, not an email address."
-    },
-    {
-      "scope": "history",
-      "kind": "email",
-      "path": "tests/test_reclaim.py",
-      "fingerprint": "e4962f40f9a736a1",
-      "reason": "A fake Git SSH remote on the reserved .invalid domain in a test fixture, not a personal identity."
+      "kind": "dependency-license-review",
+      "path": "rust/Cargo.lock",
+      "fingerprint": "82eae30c391eaa90",
+      "reason": "cargo:unicode-ident@1.0.27 declares (MIT OR Apache-2.0) AND Unicode-3.0 and ships LICENSE-MIT, LICENSE-APACHE, and LICENSE-UNICODE (Unicode License V3, a permissive copyright/permission notice for Unicode data files and software); documented in rust/UPSTREAM.md."
     }
   ]
 }

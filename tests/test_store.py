@@ -3,7 +3,6 @@ import contextlib
 import io
 import csv
 import os
-import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -414,18 +413,15 @@ class StoreTests(unittest.TestCase):
 
     def test_publish_race_preserves_other_process_destination(self):
         record = self.archive()
-        target = shlex.quote(str(self.source))
-        run = hosts.run
+        run = hosts.python_run
+        race = ('check = refuse_existing\ndef refuse_existing(target):\n    check(target)\n'
+                '    target.mkdir()\n    (target / "foreign").write_bytes(b"keep")\n')
 
-        def racing_publish(host, script, **kwargs):
-            if script.startswith("set -euo pipefail"):
-                script = (f'tar() {{ mkdir -p {target}; printf keep > {target}/foreign; return 9; }}; '
-                          f'mv() {{ mkdir -p {target}; printf keep > {target}/foreign; command mv "$@"; }}; '
-                          + script)
-            return run(host, script, **kwargs)
+        def racing_publish(host, source, request, **kwargs):
+            return run(host, source.replace("\ntry:\n    request", "\n" + race + "try:\n    request", 1), request, **kwargs)
 
-        with patch.object(hosts, "run", side_effect=racing_publish):
-            with self.assertRaises(subprocess.CalledProcessError):
+        with patch.object(hosts, "python_run", side_effect=racing_publish):
+            with self.assertRaisesRegex(FileExistsError, "restore destination already exists:"):
                 store.restore(record.id, self.nas)
         self.assertEqual((self.source / "foreign").read_bytes(), b"keep")
         self.assertEqual(list(self.source.iterdir()), [self.source / "foreign"])

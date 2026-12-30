@@ -18,6 +18,11 @@ try:
 except ImportError:
     fcntl = None
 
+if __package__:
+    from . import reclaim_probe as _probe
+else:
+    _probe = sys.modules.get('_coldcleaner_reclaim_probe')
+
 
 MIN_BYTES = 4096
 CHUNK_SIZE = 1024 * 1024
@@ -59,6 +64,8 @@ APFS_APPLY_NOTE = (
     'refusing to overwrite live files via clonefile+replace to avoid concurrent-save races and directory ACL inheritance'
 )
 TEXT_LIMIT = 20
+SESSION_IDLE_DAYS = 7
+SESSION_CACHE_TTL_SECONDS = 2.0
 
 
 class UnsupportedReflinkError(OSError):
@@ -69,8 +76,22 @@ class FileChangedError(OSError):
     pass
 
 
+class HardlinkedError(FileChangedError):
+    pass
+
+
 class LeasedError(OSError):
     pass
+
+
+class ActiveSessionError(OSError):
+    pass
+
+
+class SessionDiscoveryError(OSError):
+    def __init__(self, errors):
+        self.errors = list(errors)
+        super().__init__('; '.join(self.errors))
 
 
 def _git(path, *args):
@@ -182,6 +203,11 @@ def _protected_roots(extra=()):
     for item in extra:
         if item:
             _add_protected(locations, item)
+            if str(item).endswith('*'):
+                pattern = Path(item).expanduser()
+                for match in pattern.parent.glob(pattern.name):
+                    if match.is_symlink():
+                        _add_protected(locations, match)
     return tuple(locations)
 
 
@@ -193,7 +219,15 @@ def _in_roots(path, resolved_roots):
 def _is_protected(path, protected_roots):
     abs_p = Path(os.path.abspath(path))
     real_p = Path(os.path.realpath(path))
-    return any(abs_p.is_relative_to(prot) or real_p.is_relative_to(prot) for prot in protected_roots)
+    for prot in protected_roots:
+        if abs_p.is_relative_to(prot) or real_p.is_relative_to(prot):
+            return True
+        if prot.name.endswith('*'):
+            fold = str.casefold if sys.platform == 'darwin' else os.path.normcase
+            prefix = fold(str(prot)[:-1])
+            if fold(str(abs_p)).startswith(prefix) or fold(str(real_p)).startswith(prefix):
+                return True
+    return False
 
 
 def _has_keep_local(path):
@@ -207,24 +241,47 @@ def _has_keep_local(path):
 
 
 def _lease_active(lease_path, now=None):
-    if not os.path.lexists(lease_path):
-        return False
     try:
-        if not stat.S_ISREG(os.lstat(lease_path).st_mode):
+        linfo = os.lstat(lease_path)
+    except FileNotFoundError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        return True
+    except OSError:
+        return True
+    if not stat.S_ISREG(linfo.st_mode) or getattr(linfo, 'st_file_attributes', 0) & 0x400:
+        return True
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(lease_path, flags)
+    except FileNotFoundError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        return True
+    except OSError:
+        return True
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
+                or not os.path.samestat(linfo, info)):
             return True
-        text = Path(lease_path).read_text(encoding='utf-8').strip()
+        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+            fd = None
+            text = stream.read().strip()
         if not LEASE_TIME.fullmatch(text):
             return True
         expiry = datetime.strptime(text, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
     except (OSError, ValueError):
         return True
+    finally:
+        if fd is not None:
+            os.close(fd)
     current = time.time() if now is None else now
     return expiry > current
 
 
 def _folder_has_active_lease(folder, now=None):
-    direct = os.path.join(folder, LEASE)
-    if os.path.lexists(direct) and _lease_active(direct, now=now):
+    if _lease_active(os.path.join(folder, LEASE), now=now):
         return True
     try:
         names = os.listdir(folder)
@@ -236,10 +293,76 @@ def _folder_has_active_lease(folder, now=None):
     return False
 
 
+LEASE_STATE = _probe.LEASE_STATE if _probe is not None else '~/.local/state/coldcleaner/leases.json'
+
+
+def _lease_lock_state_path():
+    return LEASE_STATE if LEASE_STATE != _probe.LEASE_STATE else None
+
+
+def _registered_lease_active(path, now=None, state_path=None):
+    resolved_state = state_path if state_path is not None else _lease_lock_state_path()
+    return _probe.has_active_registered_lease(path, now=now, state_path=resolved_state)
+
+
 def _has_active_lease_above(path, now=None):
     current = Path(os.path.realpath(path))
+    if _registered_lease_active(str(current), now=now):
+        return True
     while True:
         if _folder_has_active_lease(str(current), now=now):
+            return True
+        if current == current.parent:
+            return False
+        current = current.parent
+
+
+def _discover_agent_sessions(*, session_idle_days=SESSION_IDLE_DAYS, cached=False, now=None):
+    current = time.time() if now is None else float(now)
+    since = current - session_idle_days * 86400
+    try:
+        activity = _probe.workspaces(since=since, cached=cached)
+    except Exception as exc:
+        return [], [f'IN USE: agent session discovery incomplete: {type(exc).__name__}: {exc}']
+    blocked = list(activity.get('blocked') or ())
+    if blocked:
+        return [], blocked
+    return list(activity.get('threads') or ()), []
+
+
+def _path_blocked_by_agent_session(path, threads, broad_roots, *, now=None, session_idle_days=SESSION_IDLE_DAYS):
+    if not threads:
+        return False
+    current = time.time() if now is None else float(now)
+    cutoff = current - session_idle_days * 86400
+    path_key = _probe.real_key(path)
+    broad = [str(root) for root in broad_roots] + [str(Path.home())]
+    for _name, reference, updated in threads:
+        if updated is not None and updated <= cutoff:
+            continue
+        thread_key = _probe.real_key(reference)
+        held = _probe.overlap_keys(path_key, thread_key)
+        if (updated is not None and held and path_key != thread_key
+                and _probe.contains_key(thread_key, path_key)
+                and _probe.broad_folder(reference, thread_key, broad)):
+            held = False
+        if held:
+            return True
+    return False
+
+
+def _folder_has_active_agent_marker(folder):
+    try:
+        _probe.check_agent_markers(folder)
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def _has_active_agent_marker_above(path):
+    current = Path(os.path.realpath(path))
+    while True:
+        if _folder_has_active_agent_marker(str(current)):
             return True
         if current == current.parent:
             return False
@@ -384,9 +507,28 @@ def _fideduperange_ioctl(src_fd, buf):
     fcntl.ioctl(src_fd, FIDEDUPERANGE, buf, True)
 
 
-def _dedupe_linux(donor, target, donor_st, target_st):
+class _ApplySessionCache:
+    def __init__(self, ttl=SESSION_CACHE_TTL_SECONDS):
+        self.ttl = ttl
+        self.threads = None
+        self.errors = ()
+        self.fetched_at = None
+
+    def get(self, *, force_refresh=False):
+        now = time.monotonic()
+        if (force_refresh or self.fetched_at is None
+                or (now - self.fetched_at) >= self.ttl):
+            threads, errors = _discover_agent_sessions(cached=False)
+            self.threads = threads
+            self.errors = tuple(errors)
+            self.fetched_at = None if errors else time.monotonic()
+        return self.threads, list(self.errors)
+
+
+def _dedupe_linux(donor, target, donor_st, target_st, *, broad_roots=(), session_cache=None):
     open_ro = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     open_rw = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    offset = 0
     src_fd = os.open(donor, open_ro)
     try:
         if _stat_key(os.fstat(src_fd)) != _stat_key(donor_st):
@@ -397,23 +539,41 @@ def _dedupe_linux(donor, target, donor_st, target_st):
             if not stat.S_ISREG(dst_cur.st_mode) or _stat_key(dst_cur) != _stat_key(target_st):
                 raise FileChangedError('target changed before dedupe')
             size = target_st.st_size
-            offset = 0
-            total_deduped = 0
+            if session_cache is None:
+                session_cache = _ApplySessionCache()
             while offset < size:
-                if _has_active_lease_above(os.path.dirname(target)):
-                    raise LeasedError('target leased before dedupe')
-                chunk = min(DEDUPE_MAX_CHUNK, size - offset)
-                buf = bytearray(24 + 32)
-                struct.pack_into('=QQHHI', buf, 0, offset, chunk, 1, 0, 0)
-                struct.pack_into('=qQQiI', buf, 24, dst_fd, offset, 0, 0, 0)
                 try:
-                    _fideduperange_ioctl(src_fd, buf)
-                except OSError as exc:
-                    if exc.errno in UNSUPPORTED_ERRNOS:
-                        raise UnsupportedReflinkError(exc.errno, exc.strerror) from None
-                    if exc.errno == getattr(errno, 'ETXTBSY', -1):
-                        raise FileChangedError('target busy during dedupe') from None
-                    raise
+                    _probe._LEASE_LOCK_STATE.waited = False
+                    with _probe._lease_registry_lock(_lease_lock_state_path(), shared=True):
+                        waited = _probe._last_lease_lock_waited()
+                        live_sessions, live_session_errors = session_cache.get(force_refresh=waited)
+                        if live_session_errors:
+                            raise SessionDiscoveryError(live_session_errors)
+                        if (_path_blocked_by_agent_session(target, live_sessions, broad_roots)
+                                or _path_blocked_by_agent_session(donor, live_sessions, broad_roots)):
+                            raise ActiveSessionError('path has active agent session before dedupe')
+                        if (_has_active_lease_above(os.path.dirname(target))
+                                or _has_active_lease_above(os.path.dirname(donor))):
+                            raise LeasedError('path leased before dedupe')
+                        if (_has_active_agent_marker_above(os.path.dirname(target))
+                                or _has_active_agent_marker_above(os.path.dirname(donor))):
+                            raise ActiveSessionError('path has active agent session marker before dedupe')
+                        if os.fstat(src_fd).st_nlink > 1 or os.fstat(dst_fd).st_nlink > 1:
+                            raise HardlinkedError('file has another hard link')
+                        chunk = min(DEDUPE_MAX_CHUNK, size - offset)
+                        buf = bytearray(24 + 32)
+                        struct.pack_into('=QQHHI', buf, 0, offset, chunk, 1, 0, 0)
+                        struct.pack_into('=qQQiI', buf, 24, dst_fd, offset, 0, 0, 0)
+                        try:
+                            _fideduperange_ioctl(src_fd, buf)
+                        except OSError as exc:
+                            if exc.errno in UNSUPPORTED_ERRNOS:
+                                raise UnsupportedReflinkError(exc.errno, exc.strerror) from None
+                            if exc.errno == getattr(errno, 'ETXTBSY', -1):
+                                raise FileChangedError('target busy during dedupe') from None
+                            raise
+                except ValueError as exc:
+                    raise LeasedError(str(exc)) from None
                 _, _, bytes_deduped, status, _ = struct.unpack_from('=qQQiI', buf, 24)
                 if status == FILE_DEDUPE_RANGE_DIFFERS:
                     raise FileChangedError('file changed concurrently during kernel dedupe')
@@ -430,17 +590,18 @@ def _dedupe_linux(donor, target, donor_st, target_st):
                     raise OSError(f'unexpected FIDEDUPERANGE status: {status}')
                 if bytes_deduped == 0:
                     break
-                step = min(bytes_deduped, chunk)
-                total_deduped += step
-                offset += step
-            return total_deduped
+                offset += min(bytes_deduped, chunk)
+            return offset
         finally:
             os.close(dst_fd)
+    except OSError as exc:
+        exc.bytes_deduped = offset
+        raise
     finally:
         os.close(src_fd)
 
 
-def reflink_replace(donor, target, donor_st, target_st, backend):
+def reflink_replace(donor, target, donor_st, target_st, backend, *, broad_roots=(), session_cache=None):
     if donor_st.st_dev != target_st.st_dev:
         raise UnsupportedReflinkError(errno.EXDEV, 'cross-device reflink refused')
     if not (stat.S_ISREG(donor_st.st_mode) and stat.S_ISREG(target_st.st_mode)):
@@ -448,7 +609,9 @@ def reflink_replace(donor, target, donor_st, target_st, backend):
     if donor_st.st_size != target_st.st_size:
         raise FileChangedError('size mismatch before reflink')
     if backend == 'linux-fideduperange':
-        return _dedupe_linux(donor, target, donor_st, target_st)
+        return _dedupe_linux(
+            donor, target, donor_st, target_st, broad_roots=broad_roots, session_cache=session_cache
+        )
     raise UnsupportedReflinkError(errno.ENOTSUP, 'backend does not support kernel-atomic in-place deduplication')
 
 
@@ -554,7 +717,7 @@ def _is_dirty(rel, dirty):
     return False
 
 
-def _scan_worktree(worktree, dirty, open_writes, min_bytes, skipped, by_rel, protected_roots):
+def _scan_worktree(worktree, dirty, open_writes, min_bytes, skipped, by_rel, protected_roots, *, include_empty=False):
     euid = os.geteuid() if hasattr(os, 'geteuid') else None
 
     def walk_dir(directory, prefix):
@@ -564,6 +727,23 @@ def _scan_worktree(worktree, dirty, open_writes, min_bytes, skipped, by_rel, pro
             skipped['unreadable'] += 1
             return
         for entry in entries:
+            if entry.name.casefold() not in _probe.AGENT_MARKER_DIRS:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                skipped['active_agent_session'] += 1
+                return
+            if stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 1024:
+                skipped['active_agent_session'] += 1
+                return
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    _probe.check_agent_dir_markers(Path(entry.path))
+                except (OSError, ValueError):
+                    skipped['active_agent_session'] += 1
+                    return
+        for entry in entries:
             name = entry.name
             if name == '.git':
                 skipped['git_metadata'] += 1
@@ -572,13 +752,20 @@ def _scan_worktree(worktree, dirty, open_writes, min_bytes, skipped, by_rel, pro
                 skipped['leased'] += 1
                 continue
             rel = name if not prefix else f'{prefix}/{name}'
+            is_agent_dir = name.casefold() in _probe.AGENT_MARKER_DIRS
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
+                if is_agent_dir:
+                    skipped['active_agent_session'] += 1
+                    return
                 skipped['unreadable'] += 1
                 continue
             mode = st.st_mode
-            if stat.S_ISLNK(mode):
+            if stat.S_ISLNK(mode) or getattr(st, 'st_file_attributes', 0) & 1024:
+                if is_agent_dir:
+                    skipped['active_agent_session'] += 1
+                    return
                 skipped['symlink'] += 1
                 continue
             if _is_protected(entry.path, protected_roots):
@@ -595,6 +782,15 @@ def _scan_worktree(worktree, dirty, open_writes, min_bytes, skipped, by_rel, pro
                     continue
                 if _folder_has_active_lease(entry.path):
                     skipped['leased'] += 1
+                    continue
+                if name.casefold() in _probe.AGENT_MARKER_DIRS:
+                    try:
+                        _probe.check_agent_dir_markers(Path(entry.path))
+                    except (OSError, ValueError):
+                        skipped['active_agent_session'] += 1
+                        continue
+                if _folder_has_active_agent_marker(entry.path):
+                    skipped['active_agent_session'] += 1
                     continue
                 walk_dir(entry.path, rel)
                 continue
@@ -613,7 +809,7 @@ def _scan_worktree(worktree, dirty, open_writes, min_bytes, skipped, by_rel, pro
             if (st.st_dev, st.st_ino) in open_writes:
                 skipped['open_for_write'] += 1
                 continue
-            if st.st_size == 0 or st.st_size < min_bytes:
+            if (st.st_size == 0 and not include_empty) or st.st_size < min_bytes:
                 skipped['below_min_size'] += 1
                 continue
             by_rel.setdefault(rel, []).append((entry.path, st, worktree))
@@ -666,8 +862,16 @@ def dedupe(
             pass
 
     open_writes = _open_write_inodes()
+    session_threads, session_errors = _discover_agent_sessions(cached=False)
+    if session_errors:
+        errors.extend(session_errors)
+        groups = []
+    session_abort = False
+    apply_session_cache = _ApplySessionCache()
 
     for group in groups:
+        if session_abort:
+            break
         eligible = []
         for wt in group:
             if not _in_roots(wt, resolved_roots):
@@ -680,6 +884,11 @@ def dedupe(
                 continue
             if _has_active_lease_above(wt):
                 skipped['leased'] += 1
+                continue
+            if _has_active_agent_marker_above(wt) or _path_blocked_by_agent_session(
+                wt, session_threads, resolved_roots
+            ):
+                skipped['active_agent_session'] += 1
                 continue
             eligible.append(wt)
         worktrees_scanned += len(eligible)
@@ -748,6 +957,9 @@ def dedupe(
                         if extents_shared(donor_path, donor_st, path, st, current_backend):
                             skipped['already_shared'] += 1
                             continue
+                        if donor_st.st_nlink > 1 or st.st_nlink > 1:
+                            skipped['hardlinked'] += 1
+                            continue
                         if not apply:
                             candidate_files += 1
                             reclaimable_bytes += st.st_size
@@ -759,26 +971,48 @@ def dedupe(
                                 action='would reflink',
                             ))
                             continue
-                        if _has_active_lease_above(os.path.dirname(path)):
+                        if (_has_active_lease_above(os.path.dirname(path))
+                                or _has_active_lease_above(os.path.dirname(donor_path))):
                             skipped['leased'] += 1
                             continue
+                        if (_has_active_agent_marker_above(os.path.dirname(path))
+                                or _has_active_agent_marker_above(os.path.dirname(donor_path))):
+                            skipped['active_agent_session'] += 1
+                            continue
                         try:
-                            deduped = reflink_replace(donor_path, path, donor_st, st, current_backend)
-                        except UnsupportedReflinkError:
-                            device_backends[dev] = 'unsupported'
-                            skipped['unsupported_filesystem'] += 1
-                        except LeasedError:
-                            skipped['leased'] += 1
-                        except FileChangedError:
-                            skipped['changed_during_reflink'] += 1
-                        except PermissionError:
-                            skipped['permission_denied'] += 1
+                            deduped = reflink_replace(
+                                donor_path,
+                                path,
+                                donor_st,
+                                st,
+                                current_backend,
+                                broad_roots=resolved_roots,
+                                session_cache=apply_session_cache,
+                            )
                         except OSError as exc:
-                            errors.append(f'{path}: {exc}')
+                            deduped = getattr(exc, 'bytes_deduped', 0)
+                            if isinstance(exc, UnsupportedReflinkError):
+                                device_backends[dev] = 'unsupported'
+                                skipped['unsupported_filesystem'] += 1
+                            elif isinstance(exc, LeasedError):
+                                skipped['leased'] += 1
+                            elif isinstance(exc, SessionDiscoveryError):
+                                errors.extend(exc.errors)
+                                session_abort = True
+                            elif isinstance(exc, ActiveSessionError):
+                                skipped['active_agent_session'] += 1
+                            elif isinstance(exc, HardlinkedError):
+                                skipped['hardlinked'] += 1
+                            elif isinstance(exc, FileChangedError):
+                                skipped['changed_during_reflink'] += 1
+                            elif isinstance(exc, PermissionError):
+                                skipped['permission_denied'] += 1
+                            else:
+                                errors.append(f'{path}: {exc}')
                         else:
                             if deduped <= 0:
                                 skipped['not_deduped'] += 1
-                                continue
+                        if deduped > 0:
                             candidate_files += 1
                             relinked_files += 1
                             reclaimable_bytes += deduped
@@ -788,14 +1022,24 @@ def dedupe(
                                 target=path,
                                 bytes=deduped,
                                 sha256=digest,
-                                action='reflinked',
+                                action='reflinked' if deduped == st.st_size else 'partially reflinked',
                             ))
+                        if session_abort:
+                            break
+                    if session_abort:
+                        break
                     for digest, count in digest_counts.items():
                         if count == 1 and digest != primary_digest:
                             skipped['content_differs'] += 1
+                if session_abort:
+                    break
+            if session_abort:
+                break
+        if session_abort:
+            break
 
     backends_seen = set(device_backends.values())
-    if 'linux-fideduperange' in backends_seen:
+    if 'linux-fideduperange' in backends_seen or reclaimed_bytes:
         backend = 'linux-fideduperange'
         apply_supported = True
         status = 'incomplete' if errors else 'ok'
@@ -917,19 +1161,32 @@ def run_host(host, roots, *, apply=False, min_bytes=MIN_BYTES, protected=()):
         )
     if host.ssh is None:
         return dedupe(roots, apply=apply, min_bytes=min_bytes, protected=protected)
-    from . import hosts as hosts_mod
-    source = Path(__file__).read_text(encoding='utf-8') + '\n' + REMOTE_RUNNER
+    from . import hosts as hosts_mod, locking as locking_mod, reclaim_probe as probe_mod
+    probe_source = (
+        Path(locking_mod.__file__).read_text(encoding='utf-8')
+        + '\n'
+        + Path(probe_mod.__file__).read_text(encoding='utf-8')
+    )
+    bootstrap = (
+        'import sys, types\n'
+        '_coldcleaner_probe = types.ModuleType("_coldcleaner_reclaim_probe")\n'
+        '_coldcleaner_probe.__package__ = ""\n'
+        f'exec({probe_source!r}, _coldcleaner_probe.__dict__)\n'
+        'sys.modules["_coldcleaner_reclaim_probe"] = _coldcleaner_probe\n'
+    )
+    source = bootstrap + Path(__file__).read_text(encoding='utf-8') + '\n' + REMOTE_RUNNER
     payload = dict(roots=list(roots), apply=bool(apply), min_bytes=int(min_bytes), protected=list(protected))
     completed = hosts_mod.python_run(host, source, payload, timeout=1800)
     return json.loads(completed.stdout.decode('utf-8'))
 
 
 def run_hosts(config, selected, *, apply=False, min_bytes=MIN_BYTES):
+    from . import rules
     if len(selected) == 1:
         host = selected[0]
         host_cfg = config['hosts'][host.name]
         roots = host_cfg.get('roots', [])
-        protected = host_cfg.get('protected', [])
+        protected = rules.protected_paths(host_cfg)
         result = run_host(host, roots, apply=apply, min_bytes=min_bytes, protected=protected)
         return dict(host=host.name, **result)
     host_results = []
@@ -941,7 +1198,7 @@ def run_hosts(config, selected, *, apply=False, min_bytes=MIN_BYTES):
     for host in selected:
         host_cfg = config['hosts'][host.name]
         roots = host_cfg.get('roots', [])
-        protected = host_cfg.get('protected', [])
+        protected = rules.protected_paths(host_cfg)
         res = run_host(host, roots, apply=apply, min_bytes=min_bytes, protected=protected)
         host_results.append(dict(name=host.name, **res))
         skipped.update(res['skipped'])

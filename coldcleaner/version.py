@@ -7,7 +7,7 @@ CHECKOUT = Path(__file__).resolve().parent.parent
 
 
 def git(checkout, *args):
-    return subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=True, timeout=30)
+    return subprocess.run(['git', '-C', str(checkout), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
 
 
 def describe(checkout=CHECKOUT):

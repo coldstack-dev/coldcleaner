@@ -132,7 +132,7 @@ class VersionCase(unittest.TestCase):
     def test_cleanup_report_keeps_starting_version_when_checkout_advances(self):
         describe = version.describe
         label = describe(self.checkout)
-        config = rules.load(); config.update(report_dir=str(self.root / 'reports'), nas_root=str(self.root / 'nas'))
+        config = rules.load(Path(__file__).parent / 'fixtures' / 'rules.toml'); config.update(report_dir=str(self.root / 'reports'), nas_root=str(self.root / 'nas'))
         def measure(host):
             run(self.checkout, 'commit', '-q', '--allow-empty', '-m', 'during cleanup')
             return disk.Usage(100, 20, 20)

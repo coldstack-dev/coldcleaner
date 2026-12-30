@@ -37,15 +37,22 @@ def argv(host: Host, script: str) -> list[str]:
 
 
 def run(host: Host, script: str, *, check: bool = True, timeout: float = 3600,
-        stdout=subprocess.PIPE, stdin_bytes: bytes | None = None, progress: bool = False) -> subprocess.CompletedProcess:
+        stdout=subprocess.PIPE, stdin_bytes: bytes | None = None, progress: bool = False,
+        env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     if host.kind in ("wsl", "wsl-maintenance"):
         raise ValueError("Windows WSL execution is retired; use an explicitly approved execution host")
     cmd = argv(host, script)
     if host.kind == "powershell":
         stdin_bytes = script.encode()
+    if stdin_bytes is None:
+        if host.kind == "posix" and host.ssh is not None:
+            cmd = [cmd[0], "-n", *cmd[1:]]
+        stdin_kwargs = {"stdin": subprocess.DEVNULL}
+    else:
+        stdin_kwargs = {"input": stdin_bytes}
     if not progress:
-        return subprocess.run(cmd, input=stdin_bytes, stdout=stdout, stderr=subprocess.PIPE,
-                              check=check, timeout=timeout)
+        return subprocess.run(cmd, stdout=stdout, stderr=subprocess.PIPE,
+                              check=check, timeout=timeout, env=env, **stdin_kwargs)
     chunks = []
     finished = threading.Event()
     read_fd, write_fd = os.pipe()
@@ -65,8 +72,8 @@ def run(host: Host, script: str, *, check: bool = True, timeout: float = 3600,
         worker = threading.Thread(target=forward)
         worker.start()
         try:
-            result = subprocess.run(cmd, input=stdin_bytes, stdout=stdout, stderr=writer,
-                                    check=False, timeout=timeout)
+            result = subprocess.run(cmd, stdout=stdout, stderr=writer,
+                                    check=False, timeout=timeout, env=env, **stdin_kwargs)
         finally:
             finished.set()
             worker.join()
@@ -81,15 +88,17 @@ def popen(host: Host, script: str, **kwargs) -> subprocess.Popen:
         raise ValueError("Windows WSL execution is retired; use an explicitly approved execution host")
     if host.kind == "powershell":
         raise ValueError("streaming is only supported on posix and wsl hosts")
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.Popen(argv(host, script), **kwargs)
 
 
-def controller(args, *, check=True, timeout=180, git_noninteractive=False):
+def controller(args, *, check=True, timeout=180, git_noninteractive=False, env=None):
     if os.name == 'nt':
-        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='Never') if git_noninteractive else None
-        return subprocess.run(args, check=check, timeout=timeout, capture_output=True, env=env)
+        if git_noninteractive:
+            env = dict(env or os.environ, GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='Never')
+        return subprocess.run(args, stdin=subprocess.DEVNULL, check=check, timeout=timeout, capture_output=True, env=env)
     prefix = 'GIT_TERMINAL_PROMPT=0 ' if git_noninteractive else ''
-    return run(LOCAL, prefix + shlex.join(args), check=check, timeout=timeout)
+    return run(LOCAL, prefix + shlex.join(args), check=check, timeout=timeout, env=env)
 
 
 def python_argv(host):

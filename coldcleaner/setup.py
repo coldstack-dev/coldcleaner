@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import tomllib
 
-from . import rules
+from . import regular_file, rules
 
 
 def value(item):
@@ -26,7 +26,7 @@ def ask(prompt, choices):
 
 def configure(path, yes=False):
     path = Path(path)
-    original = path.read_bytes()
+    original = regular_file.read(path, rules.MAX_RULES_BYTES)
     rules.load(path)
     if yes:
         print('Current settings retained; cleanup still requires reclaim --apply.')
@@ -58,7 +58,7 @@ def configure(path, yes=False):
                     entry['age_days'] = int(age)
             elif aged:
                 host['archive'] = [entry for entry in host['archive'] if entry not in aged]
-    wait = input('6. Wait period in days [blank keeps current per-tier waits]: ').strip()
+    wait = input('6. Wait period in days, replacing per-tier and per-entry waits [blank keeps the current setting]: ').strip()
     if wait:
         days = float(wait)
         if not math.isfinite(days) or days < 0:

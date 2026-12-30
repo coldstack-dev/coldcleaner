@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import gzip
 import json
 import re
@@ -5,11 +6,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import locking, report, store
+from . import locking, report, rules, scan_cache, store
 from .report_files import is_apply, log_paths, timestamp, written
 
 DAYS = 7
-TIERS = ('worktree', 'clone', 'archive', 'rebuild')
+TIERS = rules.ALL_TIERS
 USAGE = re.compile(r'(Before|After): ([\d.]+)% \([\d.]+ GiB \((\d+) bytes\) of [\d.]+ GiB \((\d+) bytes\)\)')
 DRILL_RESULTS = ('pass', 'fail')
 HUMAN_COMMANDS = ('approve', 'restore', 'find')
@@ -39,14 +40,18 @@ class HostMetrics:
 def actions(directory):
     lock = Path(directory) / 'reclaim-actions.lock'
     if not lock.exists():
-        return read_actions(Path(directory))
+        yield from iter_actions(Path(directory))
+        return
     with lock.open() as stream:
         locking.lock(stream, shared=True)
-        return read_actions(Path(directory))
+        yield from iter_actions(Path(directory))
 
 
 def read_actions(directory):
-    rows = []
+    return sorted(iter_actions(directory), key=lambda row: row['at'])
+
+
+def iter_actions(directory):
     for path in log_paths(directory):
         opener = gzip.open if path.suffix == '.gz' else open
         with opener(path, 'rb') as stream:
@@ -61,34 +66,40 @@ def read_actions(directory):
                         and isinstance(row.get('reason'), str) and type(row.get('bytes')) is int):
                     raise ValueError(f'{where}: missing host, path, tier, action, reason or bytes')
                 row['at'] = timestamp(row.get('at'), where)
-                rows.append(row)
-    return sorted(rows, key=lambda row: row['at'])
+                yield row
 
 
 def add_actions(found, rows, since):
-    removed, held_since = {}, {}
-    for row in rows:
+    removed, latest, cleared, holds = {}, {}, {}, {}
+    for sequence, row in enumerate(rows):
         if row['tier'] not in TIERS:
             continue
         key = row['host'], row['path']
-        entry = found.setdefault(row['host'], HostMetrics())
-        recent = row['at'] >= since
-        if recent and key in removed and row['at'] > removed[key]:
-            entry.recreated.add(row['path'])
-        if report.held(row):
-            held_since.setdefault(key, row['at'])
+        if row['host'] not in found:
+            found[row['host']] = HostMetrics()
+        entry = found[row['host']]
+        at = row['at']
+        held, acted = report.held(row), report.acted(row)
+        if held:
+            holds.setdefault(key, []).append((at, sequence))
         elif row['action'] != 'error':
-            held_since.pop(key, None)
-        if report.acted(row):
-            removed[key] = row['at']
-        if recent:
+            cleared[key] = max(cleared.get(key, (at, sequence)), (at, sequence))
+        if acted:
+            removed[key] = min(removed.get(key, at), at)
+        if at >= since:
+            latest[key] = max(latest.get(key, at), at)
             entry.candidates.add(row['path'])
-            if report.acted(row):
+            if acted:
                 entry.acted.add(row['path'])
                 entry.acted_bytes += row['bytes']
-            elif report.held(row):
+            elif held:
                 entry.held.add(row['path'])
-    return held_since
+    for key, first in removed.items():
+        if key in latest and latest[key] > first:
+            found[key[0]].recreated.add(key[1])
+    # A collected host can append older actions after newer local rows.
+    return {key: start[0] for key, times in holds.items()
+            if (start := min((t for t in times if key not in cleared or t > cleared[key]), default=None))}
 
 
 def add_held(found, held_since, directory, current):
@@ -135,10 +146,24 @@ def add_disk(found, directory, since, current):
             add_usage(found, entry.name, (entry.before.percent, entry.before.used), (entry.after.percent, entry.after.used))
 
 
-def add_restores(found, nas_root):
-    for record in store._read_index(Path(nas_root)):
-        if record.status == 'restored':
-            found.setdefault(record.host, HostMetrics()).restored += 1
+def add_restores(found, nas_root, *, use_cache=True, cache=None):
+    root = Path(nas_root)
+    if cache is not None:
+        cm = nullcontext(cache)
+    elif not use_cache:
+        cm = scan_cache.ArchiveScanCache(enabled=False, forbidden_roots=(root,))
+    elif (ambient := scan_cache.current()) is not None:
+        cm = nullcontext(ambient)
+    else:
+        cm = scan_cache.ArchiveScanCache(enabled=True, forbidden_roots=(root,))
+    with cm as active_cache:
+        counts = store._run_under_read_lock(
+            root,
+            lambda: active_cache.read_index_restored_counts(root, root / 'INDEX.csv', store._parse_index),
+        )
+    for host_name, count in counts.items():
+        if count:
+            found.setdefault(host_name, HostMetrics()).restored += count
 
 
 def add_drills(found, directory):
@@ -185,7 +210,7 @@ def add_human_actions(found, directory, since, now):
                 found.setdefault(host, HostMetrics()).human_actions += 1
 
 
-def compute(directory, nas_root, days=DAYS, now=None, current=()):
+def compute(directory, nas_root, days=DAYS, now=None, current=(), *, use_cache=True, cache=None):
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     found = {}
@@ -193,7 +218,7 @@ def compute(directory, nas_root, days=DAYS, now=None, current=()):
     add_held(found, held_since, directory, current)
     add_disk(found, directory, since, current)
     if nas_root is not None:
-        add_restores(found, nas_root)
+        add_restores(found, nas_root, use_cache=use_cache, cache=cache)
     add_drills(found, directory)
     add_human_actions(found, directory, since, now)
     return dict(sorted(found.items()))
@@ -233,3 +258,31 @@ def render(found, days=DAYS, now=None):
     if not found:
         lines.append('| (no data) | | | | | | | | | | | | |')
     return lines
+
+
+def as_json_dict(found, days=DAYS, now=None, *, scan_cache_stats=None):
+    now = now or datetime.now(timezone.utc)
+    hosts_data = {}
+    for name, entry in found.items():
+        hosts_data[name] = {
+            'acted_bytes': entry.acted_bytes,
+            'df_freed_bytes': entry.df_freed,
+            'candidates': len(entry.candidates),
+            'acted': len(entry.acted),
+            'held': len(entry.held - entry.acted),
+            'automation': entry.automation,
+            'recreated': len(entry.recreated),
+            'restored': entry.restored,
+            'human_actions': entry.human_actions,
+            'drill': ({
+                'at': entry.drill[0].isoformat(),
+                'result': entry.drill[1],
+                'id': entry.drill[2],
+            } if entry.drill else None),
+            'disk_used': list(entry.used),
+            'oldest_held': oldest(entry, now),
+        }
+    payload = {'days': days, 'hosts': hosts_data}
+    if scan_cache_stats is not None:
+        payload['scan_cache'] = scan_cache_stats.to_dict()
+    return payload

@@ -2,11 +2,11 @@ archive_before_delete = "on"
 quarantine_days = 7
 backup_copy_check = "on"
 notes_vault = "on"
-wait_period_days = 7 # Omit to keep tier and per-entry idle windows, including the temp-folder minimum.
+wait_period_days = 7 # Replaces the worktree, archive, per-entry and temp-folder windows, even longer ones. Delete this line to use them.
 alert_pct = 80
 worktree_idle_days = 7
 abandoned_idle_days = 30
-archive_idle_days = 4
+archive_idle_days = 4 # Applies only without wait_period_days.
 nas_root = "~/.local/share/coldcleaner/archive" # Archiving refuses until this is on a NAS or under local_archive_mount.
 local_archive_mount = ""
 report_dir = "~/.local/state/coldcleaner/reports"
@@ -15,14 +15,16 @@ memory_store = "~/.local/state/coldvault/preservation" # Receipts that make arti
 actions_log_mb = 10
 collect_hosts = []
 agent_worktree_hosts = []
+agent_presets = false # Also discover installed coding-agent checkouts on agent_worktree_hosts.
 max_items_per_run = 200 # Per host; a host table may override it.
 max_gib_per_run = 100 # Per host; a host table may override it.
 live = []
-approval = [] # Tiers (worktree, archive) that act only on items approved with coldcleaner approve.
+approval = [] # Gate worktree or archive, or preview dehydrate and cold-archive on named agent hosts.
 already_compressed_extensions = [".zip", ".gz", ".zst", ".7z", ".jpg", ".jpeg", ".png", ".mp4", ".mov", ".mp3", ".flac", ".gguf", ".safetensors"]
 manual_notes = []
+report_only = {} # Optional POSIX inventory by host, e.g. { local = ["~/.local/state/jobs-*"] }.
 
-[hosts.local]
+[hosts."local"]
 kind = "posix"
 managed_bytes_target = 10737418240 # Optional fleet reporting ceiling in bytes.
 max_items_per_run = 200

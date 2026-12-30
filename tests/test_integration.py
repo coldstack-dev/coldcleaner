@@ -46,9 +46,9 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn('scheduler references', self.protection.reason('/usr/local/app/data'))
 
     def test_broad_windows_references_protect_only_themselves(self):
-        protection = protect.Protection(hosts.HOSTS['winhost'], r'C:\Users\user', set(), [])
+        protection = protect.Protection(hosts.HOSTS['winhost'], r'C:\Profiles\user', set(), [])
         broad = ['C:\\', r'C:\Users', r'C:\Windows', r'C:\Program Files',
-                 r'C:\Program Files (x86)', r'C:\Users\user']
+                 r'C:\Program Files (x86)', r'C:\Profiles\user']
         def response(host, script, **kwargs):
             encoded = re.search(r"FromBase64String\('([^']+)'\)", script)[1]
             paths = json.loads(base64.b64decode(encoded))
@@ -59,8 +59,8 @@ class IntegrationTests(unittest.TestCase):
                     protection.paths = {path}
                     self.assertIn('scheduler references', protection.reason(path.lower()))
                     self.assertEqual(protection.reason(path.rstrip('\\') + r'\child'), '')
-        protection.paths = {r'C:\Users\user\jobs\task.ps1'}
-        self.assertIn('scheduler references', protection.reason(r'C:\Users\user\jobs'))
+        protection.paths = {r'C:\Profiles\user\jobs\task.ps1'}
+        self.assertIn('scheduler references', protection.reason(r'C:\Profiles\user\jobs'))
 
     def test_root_reference_is_reported_once(self):
         self.protection.paths = {'/', str(self.root)}

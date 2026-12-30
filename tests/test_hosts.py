@@ -71,7 +71,7 @@ class ConfiguredHostTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.path = Path(temporary.name) / 'rules.toml'
-        self.head = (Path(__file__).resolve().parents[1] / 'rules.example.toml').read_text().split('[hosts.local]')[0]
+        self.head = (Path(__file__).resolve().parents[1] / 'rules.example.toml').read_text().split('[hosts."local"]')[0]
         registry = patch.dict(hosts.HOSTS, {}, clear=True)
         registry.start()
         self.addCleanup(registry.stop)

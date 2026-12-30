@@ -1,30 +1,32 @@
 # coldcleaner
 
-Coldcleaner removes finished Git worktrees published on GitHub and archives listed scratch, evidence and temp folders, verifying copies before deletion. It cleans locally or over SSH (Linux, macOS and Windows).
+Coldcleaner previews disk savings in coding-agent workspaces, retires finished Git worktrees and archives scratch folders. It runs locally or over SSH on Linux, macOS and Windows.
 
 > **What it never touches**
 >
-> - Anything you did not list in your rules file. The report lists the largest folders under home or `roots`, report only.
+> - Paths outside your configured cleanup scope. Other folders appear only in reports.
 > - Anything a scheduled job uses (cron, systemd, launchd or Windows Task Scheduler).
-> - Any file a running program has open, any folder holding one, and any worktree a coding agent is using.
-> - Any folder with a `.keep-local` file in it or above it.
+> - Open files, their parent folders, and workspaces a running program or coding agent uses, including T3 Code (a desktop app that runs coding agents), Codex, Claude Code, Cursor, OpenCode, Antigravity and Windsurf.
+> - Any folder with a `.keep-local` file, an active `.coldcleaner-lease`, or an active CLI lease (`coldcleaner lease list`).
 > - System, personal and cloud-drive folders, Obsidian vaults and a host's `protected` list ([list](docs/reference.md#protections-in-detail)).
-> - Git work that is not on GitHub: uncommitted files, stashes, unpushed commits and open pull requests.
-> - Anything changed recently: 4 days for archived folders, 7 days for worktrees (1 day once merged).
+> - Open pull requests. Git work that is not on GitHub stays local unless you approve a verified archive of that worktree.
+> - Anything changed recently: 7 days with the example rules.
 > - GitHub itself (no force-push, no new repositories), virtual machines, containers and Docker volumes.
 > - Package caches (`.cache`, `.npm`, `.cargo`, `.bun`, `npm-cache`, `pip-cache`, `uv-cache`, `go-build`, `node-compile-cache`). Only explicitly supported agent cache files can be archived from `~/.cache`.
 >
-> By default nothing is changed at all. It only deletes when you pass `--apply` **and** list that tier in `live` in your rules file. The example rules list nothing.
+> Cleanup requires `--apply` **and** a tier in `live`. The example enables none.
 
 ## Install
 
-Coldcleaner needs Python 3.14; [uv](https://docs.astral.sh/uv/) downloads it automatically. Install uv if needed, then open a new terminal:
+For local previews without Python, [use the Rust CLI](docs/native.md).
+
+The full controller needs Python 3.14 or newer. [uv](https://docs.astral.sh/uv/) downloads it automatically. Install uv if needed, then open a new terminal.
 
 ```sh
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Cleanup also needs `tar`, `zstd`, `git`, `lsof` and the GitHub CLI `gh` (`gh auth login`). A dry run works without them; `coldcleaner doctor` checks `zstd`, `git` and `gh`. Other install methods (pipx, virtual environments, or running from source) are in [docs/reference.md](docs/reference.md#other-ways-to-install).
+Cleanup needs `zstd`, `git`, `lsof`, `crontab` and, on Linux, `systemctl --user`. Pull request checks need `gh` (`gh auth login`). See [other install methods](docs/reference.md#other-ways-to-install).
 
 No telemetry. Network: optional `gh` checks (auth status, PRs, branches) and `git ls-remote` to GitHub, plus SSH to any remote host configured with `ssh` (including `--host`, `--to-host`, `reclaim_hosts`, and `collect_hosts`).
 
@@ -40,8 +42,10 @@ coldcleaner reclaim --host local
 
 1. `uv tool install` adds the v0.3.3 command to `~/.local/bin` (from a clone, run `uv tool install .`).
 2. Download the example to `~/.config/coldcleaner/rules.toml` (or `$XDG_CONFIG_HOME/coldcleaner/rules.toml`). Existing files are kept.
-3. `doctor` reports PASS or FAIL per prerequisite (add `--json` for structured output). Exit 1 means a check failed; dry runs still work.
+3. `doctor` reports PASS or FAIL per prerequisite (`--json` for structured output) and exits 1 if any fail. Failed process, scheduler or open file checks keep folders out of the plan.
 4. `reclaim --host local` writes a dry-run report with proposed actions, skip reasons, disk use and estimated savings.
+
+**From a source install on Linux or macOS**, try `coldcleaner reclaim --agents`. It discovers agent checkouts offline without a rules file. [Dehydrate build outputs or archive unfinished work](docs/reference.md#idle-agent-workspaces) with individual approvals and verified recovery. [Windows](docs/reference.md#windows-and-wsl) requires explicit PowerShell rules and supports ordinary worktrees and archives only.
 
 ## Try it on a throwaway folder
 
@@ -67,7 +71,7 @@ Before enabling cleanup, create `~/.config/coldcleaner/local.json` on each host.
 
 ## Sudo
 
-Coldcleaner checks running processes before removal. On Linux and macOS, non-root users need passwordless `sudo -n` for this inventory; otherwise candidates are skipped with `IN USE: process inventory needs passwordless sudo (see README#sudo)`. If an unprivileged container reports `process inventory incomplete: /proc not readable`, run coldcleaner on the container's host.
+On Linux and macOS, non-root users need passwordless `sudo -n` for process checks; otherwise candidates are skipped with `IN USE: process inventory needs passwordless sudo (see README#sudo)`. If an unprivileged container reports `process inventory incomplete: /proc not readable`, run coldcleaner on its host.
 
 On Linux, install the read-only scan from the repository folder (repeat after upgrades):
 
@@ -77,7 +81,7 @@ python3 -c 'import coldcleaner.reclaim_probe as p; print(p.PROC_SCAN, end="")' |
 
 This needs Python 3.14; with uv, replace `python3 -c` with `"$(uv tool dir)/coldcleaner/bin/python" -c`. For remote hosts, pipe into `ssh HOST 'sudo install -D -m 0644 /dev/stdin /usr/local/libexec/coldcleaner-proc-scan.py'`.
 
-Add this rule with `sudo visudo -f /etc/sudoers.d/coldcleaner`, replacing `alice` with the user and `/usr/bin/python3` with `command -v python3` on that host:
+Add this rule with `sudo visudo -f /etc/sudoers.d/coldcleaner`, replacing `alice` with the user and `/usr/bin/python3` with that host's `command -v python3` ([`coldcleaner-rs` needs its own rule](docs/native.md#linux-process-inventory)):
 
 ```text
 alice ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/local/libexec/coldcleaner-proc-scan.py /proc
@@ -95,7 +99,7 @@ alice ALL=(root) NOPASSWD: /usr/sbin/lsof -nP -Fn, /bin/ps -axww -o command\=
 
 Open your rules file:
 
-1. Under `[hosts.local]`, set `roots` to folders holding Git repositories, e.g. `roots = ["~/projects"]`.
+1. Under `[hosts."local"]`, set `roots` to folders holding Git repositories, e.g. `roots = ["~/projects"]`.
 2. Set `archive` to scratch or temp folders to archive once idle, e.g. `archive = ["~/projects/*/.scratch"]`.
 3. Set `nas_root` to the archive folder on a NAS (network-attached storage) or a second drive named in `local_archive_mount` ([Archive storage](docs/reference.md#archive-storage)).
 4. Set a live tier, e.g. `live = ["archive"]`. Run `coldcleaner check-rules` and `coldcleaner doctor --host local` (both accept `--json`). Resolve failures, then run `coldcleaner reclaim --host local`.
@@ -106,24 +110,49 @@ Open your rules file:
 
 | `live` entry | What it removes | When |
 | --- | --- | --- |
-| `worktree` | Git worktrees under `roots` (`git worktree remove`, then the local branch) | Commits are on GitHub, branch is merged or PR closed, idle 7 days (1 day once merged). Ignored files are archived first. |
-| `archive` | Folders listed in `archive` | Idle 4 days (system temp 7 days). Archived to `nas_root` and every file's SHA-256 verified before deletion. |
+| `worktree` | Git worktrees under `roots` (`git worktree remove`, then the local branch) | Commits are on GitHub, branch is merged or PR closed, idle 7 days. Ignored files are archived first. |
+| `archive` | Folders listed in `archive` | Idle 7 days. Archived to `nas_root` and every file's SHA-256 verified before deletion. |
 
-Recover archives with `coldcleaner find TERM` and `coldcleaner restore ID` (never overwrites existing paths).
+The example's `wait_period_days = 7` sets both waits. [Without it](docs/reference.md#cleanup-policy-options), archives wait 4 days (7 in system temp) and merged worktrees 1.
+
+Recover archives with `coldcleaner find TERM` and `coldcleaner restore ID` (refuses existing destinations). Use `coldcleaner verify-archives --deep` to check integrity without extracting files. See the [archive commands](docs/reference.md#commands).
+
+## Review a cleanup plan in the terminal
+
+1. Preview with `coldcleaner reclaim --host local --approved-only`.
+2. Review with `coldcleaner triage --host local --approved-only --interactive --apply`.
+3. Process approvals with `coldcleaner reclaim --host local --approved-only --apply`.
+
+For text or JSON previews and named GitHub remotes, see the [command reference](docs/reference.md#commands).
 
 ## Run it every night
 
-Once a live run looks right, schedule `coldcleaner reclaim --apply` daily with systemd on Linux or cron on macOS ([docs/reference.md](docs/reference.md#run-it-every-night)). After a rules change, the nightly records a dry run for uncovered hosts so the next run can apply.
+Once a live run looks right, schedule `coldcleaner reclaim --apply` daily with systemd on Linux or cron on macOS ([docs/reference.md](docs/reference.md#run-it-every-night)). After a rules change, the nightly records a dry run for uncovered hosts and reports attention, so the next run can apply.
 
-Text-mode exit codes: `0` completed (including automatic dry runs), `1` failure or full SSH outage, `2` refused (bad rules or arguments), `3` attention needed (isolated SSH outage, missing apply coverage, disk `>= alert_pct`, or `>= 1 GiB` skipped by deletion limits).
+Text-mode exit codes are `0` for completion, `1` for failure or full SSH outage, `2` for refusal and `3` for attention (partial scans, denied GitHub access, isolated SSH outage, missing apply coverage, disk `>= alert_pct` or `>= 1 GiB` skipped by deletion limits).
 
-With `--json`, `reclaim`, `doctor`, `check-rules` and `reflink` return versioned JSON (`0` ok, `1` finding/refusal, `2` error; [JSON schema](docs/reference.md#calling-it-from-another-tool)).
+With `--json`, `reclaim`, `status`, `doctor`, `check-rules`, `verify-archives`, `report-diff`, `reflink` and `worktree` return [versioned JSON](docs/reference.md#calling-it-from-another-tool). `coldcleaner mcp` serves read-only tools over stdio, including `cleaner_verify_archives` and `cleaner_report_diff`.
 
 `coldcleaner reflink` deduplicates identical clean files across active Git worktrees in-place with Linux `FIDEDUPERANGE` (Btrfs/XFS). macOS APFS reports duplicates in dry-run only (`--apply` is an `unsupported` no-op); other filesystems return `unsupported`. Dry-run by default; add `--apply` and `--json`.
 
+`coldcleaner worktree PATH` creates a Git worktree and clones ignored folders such as `node_modules` with Linux `FICLONE` or APFS `clonefile`. Dry-run by default.
+
+### Hold a path with a TTL lease
+
+Scripts and coding agents can claim a time-bounded lease so cleanup skips a path, its contents and its parent folders until the TTL expires or the lease is released (stored in `~/.local/state/coldcleaner/leases.json`, no rules file required):
+
+```sh
+coldcleaner lease acquire /path/to/worktree --ttl 4h --reason "running migration"
+coldcleaner lease renew /path/to/worktree --ttl 8h
+coldcleaner lease list
+coldcleaner lease release /path/to/worktree
+```
+
+Durations accept positive combinations of `s`, `m`, `h`, `d` and `w` (for example `30m`, `4h`, `2d`, `1w`). Symlinks, `..` traversal and invalid durations fail closed. Expired leases are ignored automatically; add `--json` for machine-readable output.
+
 ## More
 
-[docs/reference.md](docs/reference.md) covers every command (`reflink`, `status`, `find TERM`, `restore ID`), remote hosts over SSH/Windows/WSL, local-drive archiving, JSON output, protections and [cleanup policy options](docs/reference.md#cleanup-policy-options). Every command accepts `--rules PATH`, `--host NAME` selects one host, `--help` describes options, and `coldcleaner --version` prints the version.
+[docs/reference.md](docs/reference.md) covers every command, SSH, local-drive archiving, [ranked proposals and holds](docs/reference.md#reports), JSON output, protections and [cleanup policy options](docs/reference.md#cleanup-policy-options). Every command accepts `--rules PATH`, `--host NAME` selects one host, `--help` describes options, and `coldcleaner --version` prints the version.
 
 ## Limitations
 
@@ -131,10 +160,11 @@ When any safety check fails, coldcleaner keeps the item. Projects with nested re
 
 ## Development
 
-Install Python 3.14, Git, tar and zstd, then run offline tests from the repository:
+Linux tests need Python 3.14+, Git, tar, zstd and [Rust](docs/native.md#build-and-copy).
+Without a local registry, run `cargo fetch --locked --manifest-path rust/Cargo.toml` before going offline.
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-Tests use temp folders, local Git remotes and fake hosts without network access. See `CONTRIBUTING.md`, `SECURITY.md` and `LICENSE`.
+See `CONTRIBUTING.md`, `SECURITY.md` and `LICENSE`.

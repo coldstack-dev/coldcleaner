@@ -1,4 +1,3 @@
-import json
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -8,10 +7,11 @@ from . import fleet, metrics, reclaim, report, report_files, top
 
 AGES = ((7, 'under 7 days'), (30, '7 to 29 days'), (90, '30 to 89 days'), (None, '90 days or more'))
 SHOWN = 10
+NO_ITEMS = 'No candidates in complete dry-run plans for the selected hosts and rules.'
 
 
 def hold(row):
-    if row['tier'] != 'worktree' or row['action'] not in ('skip', 'would archive abandoned worktree'):
+    if row['tier'] not in ('worktree', 'cold-archive') or row['action'] not in ('skip', 'would archive abandoned worktree'):
         return None
     text = row['reason'].removeprefix('ABANDONED: ')
     return next((reason for reason in report.HELD if text.startswith(reason)), None)
@@ -21,7 +21,8 @@ def held(config, hosts, now=None):
     now = now or datetime.now(timezone.utc)
     first = {}
     for row in metrics.actions(config['report_dir']):
-        first.setdefault((row['host'], row['path']), row['at'])
+        key = row['host'], row['path']
+        first[key] = min(row['at'], first.get(key, row['at']))
     items = []
     for host, entry in fleet.read_snapshot(config['report_dir']).items():
         if host not in hosts:
@@ -30,7 +31,7 @@ def held(config, hosts, now=None):
         for row in entry['rows']:
             if reason := hold(row):
                 since = min(first.get((host, row['path']), scanned), scanned)
-                items.append(dict(host=host, path=row['path'], bytes=row['bytes'], reason=reason,
+                items.append(dict(host=host, path=row['path'], bytes=row.get('allocated_bytes', row['bytes']), reason=reason,
                                   repo=top.attribution(row)[0], age=(now - since).days))
     return sorted(items, key=lambda item: (-item['age'], -item['bytes'], item['host'], item['path']))
 
@@ -75,44 +76,154 @@ def plan_items(config, hosts=None):
     covered = set()
     for plan in plans:
         found = report.dry_run_hosts(Path(str(plan).removesuffix('.plan.json') + '.md'), config['rules_sha256']) - covered
+        if hosts is not None:
+            found &= hosts
         if not found:
             continue
         covered |= found
-        for item in json.loads(plan.read_text()).get('items', []):
-            if item['host'] in found and (hosts is None or item['host'] in hosts):
+        for item in reclaim.read_plan(plan, config['rules_sha256']):
+            if item['host'] in found:
                 yield dict(item, plan=plan)
 
 
 def abandoned(config, items, days):
     ages = {(item['host'], item['path']): item['age'] for item in items}
     return [dict(item, age=ages[item['host'], item['path']]) for item in plan_items(config)
-            if item['tier'] == 'worktree' and item['approval'] and item['reason'].startswith('ABANDONED: ')
+            if item['tier'] in ('worktree', 'cold-archive') and item['approval'] and item['reason'].startswith('ABANDONED: ')
             and ages.get((item['host'], item['path']), -1) >= days]
 
 
 def rebuildable(config, hosts):
-    items = sorted((item for item in plan_items(config, hosts) if item['tier'] == 'rebuild'), key=lambda item: -item['bytes'])
+    items = sorted((item for item in plan_items(config, hosts) if item['tier'] in ('rebuild', 'dehydrate')),
+                   key=lambda item: -item['bytes'])
     if not items:
         return []
-    lines = [f"Rebuildable caches awaiting approval: {len(items)} ({sum(item['bytes'] for item in items) / 1024**3:.2f} GiB), "
-             f'deleted without a NAS copy once approved; largest {SHOWN}:']
-    lines += [f"  {item['id']}  {item['bytes'] / 1024**3:>8.2f} GiB  {item['host']}  {report.cell(item['path'])}"
-              for item in items[:SHOWN]]
-    return [*lines, 'Approve with: coldcleaner approve PLAN <ids>; the next reclaim --apply rechecks and deletes each one.']
+    lines = []
+    for tier in ('rebuild', 'dehydrate'):
+        group = [item for item in items if item['tier'] == tier]
+        if not group:
+            continue
+        policy = ('deleted without a NAS copy once approved' if tier == 'rebuild'
+                  else 'dehydrate requires a verified archive and approval')
+        lines.append(f"Rebuildable caches awaiting approval: {len(group)} ({sum(item['bytes'] for item in group) / 1024**3:.2f} GiB), "
+                     f'{policy}; largest {SHOWN}:')
+        lines.extend(f"  {item['id']}  {item['bytes'] / 1024**3:>8.2f} GiB  {item['host']}  {report.cell(item['path'])}"
+                     for item in group[:SHOWN])
+        if tier == 'dehydrate' and tier not in config['live']:
+            lines.append('Preview only. Enable dehydrate with verified storage and run a fresh preview before approval.')
+        else:
+            lines.append('Approve with: coldcleaner approve PLAN <ids>; the next reclaim --apply rechecks and deletes each one.')
+    return lines
 
 
 def archive(config, chosen, apply):
-    lines = [f"  {item['id']}  {item['age']:>4}d  {item['bytes'] / 1024**3:.2f} GiB  {item['host']}  {report.cell(item['path'])}"
-             for item in chosen]
     if not chosen:
         return ['No abandoned worktrees in the current-rules plans match.'], 0
-    if not apply:
-        return [f'Would approve {len(chosen)} abandoned worktrees for a verified NAS bundle:', *lines,
-                'Dry run. Rerun with --apply to approve them.'], 0
+    preview, lines = [], []
     plans = defaultdict(list)
     for item in chosen:
-        plans[item['plan']].append(item['id'])
+        line = f"  {item['id']}  {item['age']:>4}d  {item['bytes'] / 1024**3:.2f} GiB  {item['host']}  {report.cell(item['path'])}"
+        if item['tier'] not in config['live']:
+            preview.append(f"{line}  ({item['tier']} disabled)")
+        else:
+            lines.append(line)
+            plans[item['plan']].append(item['id'])
+    if preview:
+        preview.insert(0, 'Preview only. Enable the tier with verified storage and run a fresh preview before approval.')
+    if not lines:
+        return preview, 0
+    if not apply:
+        return [*preview, f'Would approve {len(lines)} abandoned worktrees for a verified NAS bundle:', *lines,
+                'Dry run. Rerun with --apply to approve them.'], 0
     approved = [ident for plan, ids in plans.items() for ident in reclaim.approve(config['report_dir'], plan, ids)]
-    return [f'Approved {len(approved)} abandoned worktrees:', *lines,
+    return [*preview, f'Approved {len(approved)} abandoned worktrees:', *lines,
             'The next reclaim --apply rechecks each one, copies its whole tree and head.bundle to the NAS, '
             'verifies the copy, then removes it.'], len(approved)
+
+
+def review_items(config, hosts, days):
+    names = {host.name for host in hosts}
+    items = plan_items(config, names) if days is None else (
+        item for item in abandoned(config, held(config, names), days) if item['host'] in names)
+    rows = []
+    for item in items:
+        tier, reason = item['tier'], item['reason']
+        abandoned_work = tier in ('worktree', 'cold-archive') and reason.startswith('ABANDONED: ')
+        git_proof = 'See the abandonment reason' if abandoned_work else (
+            'Head published and merged or closed' if tier in ('worktree', 'clone') else 'See scan reason')
+        if tier == 'rebuild':
+            archive_status = 'Rebuildable cache. No NAS copy planned.'
+        elif tier == 'archive' and config.get('archive_before_delete', 'on') == 'off':
+            archive_status = 'Local quarantine planned'
+        elif config.get('archive_before_delete', 'on') == 'off':
+            archive_status = 'Archive disabled by the rules'
+        elif config.get('backup_copy_check', 'on') == 'off':
+            archive_status = 'Copy checks disabled by the rules'
+        elif tier == 'worktree' and not abandoned_work:
+            archive_status = 'Verified copy required for ignored files, agent worktrees or unique reflog history'
+        else:
+            archive_status = 'Verified NAS copy required before removal'
+        live = tier in config['live']
+        rows.append(dict(item, live=live, can_approve=item['approval'] and live, git_proof=git_proof,
+                         archive_status=archive_status, protection='Hold, lease and session checks passed at scan time.'))
+    return rows
+
+
+def review_summary(row):
+    approval = ('Approval required' if row['can_approve'] else
+                'This tier is disabled' if not row['live'] else 'Approval is optional under the current rules')
+    return '\n'.join((
+        f"{ascii(row['host'])} {row['tier']} {ascii(row['path'])} ({report.size(row['bytes'])}) [{row['id']}]",
+        f"Git proof: {row['git_proof']}",
+        f"Archive: {row['archive_status']}",
+        row['protection'],
+        f"{approval}. Scan reason: {ascii(row['reason'])}",
+    ))
+
+
+def review(config, selected, rows, apply):
+    hosts = {host.name: host for host in selected}
+    if not rows:
+        print(NO_ITEMS)
+    if not apply and rows:
+        print('Preview only. Add --apply to save individual approvals and holds.')
+    for row in rows:
+        print(review_summary(row))
+        try:
+            actions = 'skip [s] / quit [q]'
+            if apply:
+                actions = ('approve [a] / ' if row['can_approve'] else '') + 'keep [k] / lease [l] / ' + actions
+            while True:
+                answer = input(actions + ' [s] ').strip().lower()
+                if answer in ('q', 'quit'):
+                    return
+                if answer in ('', 's', 'skip'):
+                    break
+                if apply and row['can_approve'] and answer in ('a', 'approve'):
+                    expected = {key: row[key] for key in reclaim.PLAN_KEYS}
+                    reclaim.approve(config['report_dir'], row['plan'], [row['id']],
+                                    expected=expected, rules_sha256=config['rules_sha256'])
+                    print('Approved for the next reclaim --apply after safety rechecks.')
+                    break
+                if apply and answer in ('k', 'keep', 'l', 'lease'):
+                    try:
+                        hold_item(hosts[row['host']], row['path'], answer)
+                    except (ValueError, RuntimeError) as exc:
+                        print(f'Could not save hold. {ascii(str(exc))}')
+                        continue
+                    break
+                print('Choose one of the displayed actions.')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+
+def hold_item(host, path, answer):
+    if answer in ('k', 'keep'):
+        result = reclaim.probe(host, 'keep-local', path=path)
+        print(f"Keep marker recorded at {ascii(result['path'])}.")
+    else:
+        ttl = input('Lease duration (for example 4h or 2d, blank to skip) ').strip()
+        if ttl:
+            result = reclaim.probe(host, 'lease-acquire', path=path, ttl=ttl)
+            print(f"Lease expires at {result['expires_at']}.")

@@ -1,12 +1,19 @@
 import base64
+import contextvars
 import json
 import ntpath
+import os
 import posixpath
 import re
 import subprocess
+import time
+from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 
-from . import disk, hosts
+from . import disk, hosts, reclaim_probe
+
+PREVIEW_SCANNER = contextvars.ContextVar('coldcleaner_scanner', default=None)
 
 
 SCHEDULERS = r'''
@@ -109,7 +116,7 @@ r = subprocess.run(['crontab', '-l'], capture_output=True, text=True)
 text.append(r.stdout)
 if r.returncode and 'no crontab' not in r.stderr.lower():
     errors.append('crontab inventory failed: ' + r.stderr.strip())
-print(json.dumps(dict(home=os.path.expanduser('~'), text='\n'.join(text), errors=errors)))
+print(json.dumps(dict(home=os.path.expanduser('~'), text='\n'.join(text), errors=errors, darwin=sys.platform == 'darwin')))
 '''
 
 
@@ -163,14 +170,17 @@ def broad_reference(path, home, windows=False):
 
 POSIX_BATCH = r'''
 import codecs, json, os, re, shutil, signal, subprocess, sys, time
+from bisect import bisect_left
 from pathlib import Path
 paths, allow_git, open_files, *options = json.load(sys.stdin)
 internal_links = set(options[0]) if options else set()
-deadline = time.monotonic() + 840
+dehydrate = len(options) > 1 and options[1]
+scanned = set(options[2]) if len(options) > 2 else set()
+deadline = options[3] if len(options) > 3 else time.monotonic() + 840
 def timed_out(*args):
     raise TimeoutError('protection check timed out')
 signal.signal(signal.SIGALRM, timed_out)
-signal.setitimer(signal.ITIMER_REAL, 840)
+signal.setitimer(signal.ITIMER_REAL, max(0, deadline - time.monotonic()))
 def check_time():
     if time.monotonic() >= deadline:
         raise TimeoutError('protection check timed out')
@@ -184,12 +194,17 @@ def check(path):
         return 'git metadata requires GitHub safety review'
     if any((x / '.keep-local').exists() for x in (p, *p.parents)):
         return '.keep-local'
+    if path in scanned:
+        return ''
     for base, dirs, files in (os.walk(p, onerror=lambda e: (_ for _ in ()).throw(e)) if p.is_dir() else []):
         check_time()
         if not allow_git and ('.git' in files or '.git' in dirs):
             return 'git metadata requires GitHub safety review'
         if '.keep-local' in files or '.keep-local' in dirs:
             return '.keep-local'
+        if dehydrate:
+            # Only build outputs move. The guard checks links against each output's root.
+            continue
         for name in dirs + files:
             item = os.path.join(base, name)
             if os.path.islink(item) and (path not in internal_links or not Path(item).resolve().is_relative_to(p)):
@@ -200,7 +215,7 @@ pending = []
 try:
     for path in paths:
         try:
-            reason = check(path)
+            reason = '' if open_files == 'only' else check(path)
             if reason:
                 reasons[path] = reason
             else:
@@ -238,8 +253,8 @@ try:
                         name = re.sub(rb"\\(?:[abfnrtv\\'\"]|x[0-9a-fA-F]{2}|[0-7]{1,3})",
                                       lambda match: codecs.escape_decode(match[0])[0], name)
                     return os.fsdecode(name.replace(bytes([92]), b'')).translate(control_names)
-                open_paths = {visible_name(line[1:]) for line in result.stdout.splitlines()
-                              if line.startswith(b'n')}
+                open_paths = sorted({visible_name(line[1:]) for line in result.stdout.splitlines()
+                                     if line.startswith(b'n')})
                 for path in pending:
                     check_time()
                     normalized = os.path.normpath(path)
@@ -247,8 +262,12 @@ try:
                         reasons[path] = 'lsof check incomplete'
                     else:
                         visible = visible_name(os.fsencode(normalized))
-                        reasons[path] = 'open files' if any(
-                            item == visible or item.startswith(visible.rstrip('/') + '/') for item in open_paths) else ''
+                        prefix = visible.rstrip('/') + '/'
+                        exact = bisect_left(open_paths, visible)
+                        child = bisect_left(open_paths, prefix)
+                        held = ((exact < len(open_paths) and open_paths[exact] == visible)
+                                or (child < len(open_paths) and open_paths[child].startswith(prefix)))
+                        reasons[path] = 'open files' if held else ''
 except (TimeoutError, subprocess.TimeoutExpired):
     reason = 'protection check timed out' if time.monotonic() >= deadline else 'lsof check timed out'
     reasons.update({path: reason for path in paths if path not in reasons})
@@ -310,24 +329,54 @@ class Protection:
     paths: set[str]
     errors: list[str]
     broad_paths: set[str] = field(default_factory=set)
+    darwin: bool = False
 
-    def reason(self, path, *, allow_git=False, internal_links=False):
-        return self.batch([path], allow_git=allow_git, internal_links=[path] if internal_links else ())[path]
+    def reason(self, path, *, allow_git=False, internal_links=False, dehydrate=False):
+        return self.batch([path], allow_git=allow_git, internal_links=[path] if internal_links else (),
+                          dehydrate=dehydrate)[path]
 
-    def batch(self, paths, *, allow_git=False, open_files=True, internal_links=()):
-        reasons = {}
+    def scheduler_holds(self, paths):
+        if self.errors:
+            return dict.fromkeys(paths, 'protection inventory incomplete: ' + '; '.join(self.errors))
+        if not self.paths:
+            return {}
+        at_or_below, subtrees = defaultdict(list), defaultdict(list)
         windows = self.host.kind == 'powershell'
         module = ntpath if windows else posixpath
+        fold = str.casefold if self.darwin else module.normcase
+        indexed = not windows and len(paths) > 1 and all(
+            item.startswith('/') and not item.startswith('//') for item in (*paths, *self.paths))
+        if indexed:
+            for item in sorted(self.paths):
+                key = PurePosixPath(fold(posixpath.normpath(item)))
+                at_or_below[key].append(item)
+                if item in self.broad_paths or broad_reference(item, self.home):
+                    continue
+                subtrees[key].append(item)
+                for parent in key.parents:
+                    # Sorted insertion keeps the same first three reasons as the single-path check.
+                    if len(at_or_below[parent]) < 3:
+                        at_or_below[parent].append(item)
+        reasons = {}
         for path in paths:
-            if self.errors:
-                reasons[path] = 'protection inventory incomplete: ' + '; '.join(self.errors)
-                continue
-            normalized = module.normcase(module.normpath(path))
-            referenced = sorted(item for item in self.paths
-                if (normalized == module.normcase(module.normpath(item))
-                    if item in self.broad_paths or broad_reference(item, self.home, windows) else overlaps(path, item, windows)))
+            if indexed:
+                key = PurePosixPath(fold(posixpath.normpath(path)))
+                referenced = list(at_or_below.get(key, ()))
+                for parent in key.parents:
+                    referenced.extend(subtrees.get(parent, ()))
+                referenced.sort()
+            else:
+                normalized = fold(module.normpath(path))
+                referenced = sorted(item for item in self.paths
+                    if (normalized == fold(module.normpath(item))
+                        if item in self.broad_paths or broad_reference(item, self.home, windows) else overlaps(normalized, fold(item), windows)))
             if referenced:
                 reasons[path] = 'scheduler references ' + ', '.join(referenced[:3])
+        return reasons
+
+    def batch(self, paths, *, allow_git=False, open_files=True, internal_links=(), dehydrate=False):
+        reasons = self.scheduler_holds(paths)
+        windows = self.host.kind == 'powershell'
         pending = list(dict.fromkeys(path for path in paths if path not in reasons))
         if not pending:
             return reasons
@@ -342,9 +391,25 @@ class Protection:
                 checked = json.loads(result.stdout)
             else:
                 request = [pending, allow_git, open_files]
-                if internal_links:
+                timeout = 900
+                scanner = PREVIEW_SCANNER.get() if self.host.ssh is None and self.host.kind == 'posix' else None
+                if scanner and open_files != 'only':
+                    deadline = time.monotonic() + 840
+                    clear = reclaim_probe.native_scan('descendants', scanner=scanner, allow_git=allow_git,
+                                                      paths=[os.fsencode(path).hex() for path in pending])
+                    if clear is None:
+                        PREVIEW_SCANNER.set(None)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    timeout = remaining + 60
+                    scanned = [path for path, ok in zip(pending, clear, strict=True) if ok] if clear else []
+                    request.extend([sorted(internal_links), dehydrate, scanned, deadline])
+                elif internal_links or dehydrate:
                     request.append(sorted(internal_links))
-                checked = disk.python(self.host, POSIX_BATCH, timeout=900, stdin_bytes=json.dumps(request).encode())
+                    if dehydrate:
+                        request.append(True)
+                checked = disk.python(self.host, POSIX_BATCH, timeout=timeout, stdin_bytes=json.dumps(request).encode())
             if not isinstance(checked, dict):
                 raise ValueError('invalid protection response')
             for path in pending:
@@ -375,4 +440,4 @@ $envs=@{}; Get-ChildItem Env: | Where-Object { $_.Value -match '^[A-Za-z]:[\\/]'
         if any(c in path for c in '*?['):
             module = ntpath if host.kind == 'powershell' else posixpath
             paths.add(module.dirname(re.split(r'[*?\[]', path)[0]))
-    return Protection(host, obj['home'], paths, obj['errors'])
+    return Protection(host, obj['home'], paths, obj['errors'], darwin=obj.get('darwin', False))

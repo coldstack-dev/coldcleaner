@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "coldcleaner"
 version = "0.3.3"
-description = "Dry-run-first disk cleanup for Linux, macOS, Windows and WSL hosts, controlled from one machine."
+description = "Preview disk cleanup on Linux, macOS and native Windows hosts from one controller."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"

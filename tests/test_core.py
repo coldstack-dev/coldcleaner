@@ -64,7 +64,7 @@ class CoreCase(unittest.TestCase):
 
 class RulesTests(CoreCase):
     def test_invalid_rules_rejected(self):
-        original = (Path(__file__).parent / 'fixtures/rules.toml').read_text()
+        original = (Path(__file__).parent / 'fixtures' / 'rules.toml').read_text()
         for old, new in [('alert_pct = 80', 'alert_pct = true'), ('alert_pct = 80', 'alert_pct = 0'),
                          ('live = [', 'live = ["oops", '),
                          ('archive_idle_days = 4', 'archive_idle_days = -1')]:
@@ -299,7 +299,7 @@ class ProtectionTests(CoreCase):
                     if 'list-units' in command and command[-1] == 'tpl@*.service':
                         if case == 'template-list-units-fails':
                             return subprocess.CompletedProcess(command, 1, '', 'Failed to connect\n')
-                        return subprocess.CompletedProcess(command, 0, 'tpl@one.service loaded active running\n', '')
+                        return subprocess.CompletedProcess(command, 0, 'tpl@job:one.service loaded active running\n', '')
                     return subprocess.CompletedProcess(command, 0, '', '')
 
                 obj = self.scheduler_inventory(self.root, commands=commands)
@@ -394,9 +394,9 @@ class ProtectionTests(CoreCase):
         self.assertEqual(obj['errors'], ['unit unreadable'])
 
     def test_unit_cron_and_home_paths(self):
-        text = '[Service]\nWorkingDirectory=%h/projects/app\nExecStart=/usr/bin/python3 /home/user/jobs/daily.py\n0 1 * * * ~/jobs/cleanup.sh'
-        paths = protect.extract_paths(text, '/home/user')
-        self.assertTrue({'/home/user/projects/app', '/usr/bin/python3', '/home/user/jobs/daily.py', '/home/user/jobs/cleanup.sh'} <= paths)
+        text = '[Service]\nWorkingDirectory=%h/projects/app\nExecStart=/usr/bin/python3 /srv/user/jobs/daily.py\n0 1 * * * ~/jobs/cleanup.sh'
+        paths = protect.extract_paths(text, '/srv/user')
+        self.assertTrue({'/srv/user/projects/app', '/usr/bin/python3', '/srv/user/jobs/daily.py', '/srv/user/jobs/cleanup.sh'} <= paths)
 
     def test_shell_home_scheduler_references_protect_real_project(self):
         for variable in ('$HOME', '${HOME}'):
@@ -409,36 +409,36 @@ class ProtectionTests(CoreCase):
                 self.assertIn('scheduler references', protection.reason(str(self.root / 'projects/app/local')))
 
     def test_plist_quoted_space(self):
-        paths = protect.extract_paths('<key>WorkingDirectory</key><string>/Users/user/Library/Work App</string>', '/Users/user')
-        self.assertIn('/Users/user/Library/Work App', paths)
-        obj = json.dumps({'WorkingDirectory': '/Users/user/Library/Work App', 'ProgramArguments': ['/usr/bin/python3', '/Users/user/app.py']})
-        self.assertIn('/Users/user/Library/Work App', protect.extract_paths(obj, '/Users/user'))
+        paths = protect.extract_paths('<key>WorkingDirectory</key><string>/Profiles/user/Library/Work App</string>', '/Profiles/user')
+        self.assertIn('/Profiles/user/Library/Work App', paths)
+        obj = json.dumps({'WorkingDirectory': '/Profiles/user/Library/Work App', 'ProgramArguments': ['/usr/bin/python3', '/Profiles/user/app.py']})
+        self.assertIn('/Profiles/user/Library/Work App', protect.extract_paths(obj, '/Profiles/user'))
 
     def test_windows_tasks_expand_environment(self):
         text = json.dumps({'Execute': 'C:\\tools\\task.exe', 'WorkingDirectory': '%USERPROFILE%\\REPOS\\Task App'})
-        paths = protect.extract_paths(text, 'C:\\Users\\user', True, {'USERPROFILE': 'C:\\Users\\user'})
+        paths = protect.extract_paths(text, 'C:\\Profiles\\user', True, {'USERPROFILE': 'C:\\Profiles\\user'})
         self.assertIn('C:\\tools\\task.exe', paths)
-        self.assertIn('C:\\Users\\user\\REPOS\\Task App', paths)
+        self.assertIn('C:\\Profiles\\user\\REPOS\\Task App', paths)
 
     def test_windows_task_running_a_wsl_mnt_path_protects_the_worktree(self):
-        worktree = 'C:\\Users\\user\\REPOS\\.worktrees\\app\\main'
-        actions = [{'Execute': 'wsl.exe', 'Arguments': '-u root -e bash "/mnt/c/Users/user/REPOS/.worktrees/app/main/tools/run.sh" --requests',
+        worktree = 'C:\\Profiles\\user\\REPOS\\.worktrees\\app\\main'
+        actions = [{'Execute': 'wsl.exe', 'Arguments': '-u root -e bash "/mnt/c/Profiles/user/REPOS/.worktrees/app/main/tools/run.sh" --requests',
                     'WorkingDirectory': None},
                    {'Execute': 'wsl.exe', 'Arguments': '-e bash /mnt/d/jobs/nightly.sh', 'WorkingDirectory': None}]
-        paths = protect.extract_paths(json.dumps(actions), 'C:\\Users\\user', True)
-        protection = protect.Protection(hosts.Host('win', 'powershell'), 'C:\\Users\\user', paths, [])
+        paths = protect.extract_paths(json.dumps(actions), 'C:\\Profiles\\user', True)
+        protection = protect.Protection(hosts.Host('win', 'powershell'), 'C:\\Profiles\\user', paths, [])
         self.assertIn('scheduler references', protection.batch([worktree, 'D:\\jobs'])[worktree])
         self.assertIn('scheduler references', protection.batch(['D:\\jobs'])['D:\\jobs'])
         for text, candidate in (('C:\\jobs\\foo=/mnt/c/tools/run.sh', 'C:\\jobs\\foo=\\mnt\\c\\tools'),
                                 ('bash /mnt/c/jobs/My\\ Folder/run.sh', 'C:\\jobs\\My Folder'),
                                 ('bash "/mnt/e/My Jobs/run.sh"', 'E:\\My Jobs')):
             with self.subTest(text=text):
-                protection = protect.Protection(hosts.Host('win', 'powershell'), 'C:\\Users\\user',
-                                                protect.extract_paths(text, 'C:\\Users\\user', True), [])
+                protection = protect.Protection(hosts.Host('win', 'powershell'), 'C:\\Profiles\\user',
+                                                protect.extract_paths(text, 'C:\\Profiles\\user', True), [])
                 self.assertIn('scheduler references', protection.batch([candidate])[candidate])
         self.assertFalse(any(protect.overlaps(path, 'C:\\x', True)
-                             for path in protect.extract_paths('bash /home/user/mnt/c/x/run.sh', 'C:\\Users\\user', True)))
-        self.assertIn('/mnt/c/Users/user/run.sh', protect.extract_paths('bash /mnt/c/Users/user/run.sh', '/home/user'))
+                             for path in protect.extract_paths('bash /srv/user/mnt/c/x/run.sh', 'C:\\Profiles\\user', True)))
+        self.assertIn('/mnt/c/Profiles/user/run.sh', protect.extract_paths('bash /mnt/c/Profiles/user/run.sh', '/srv/user'))
 
     def test_overlap_both_directions_and_component_boundary(self):
         self.assertTrue(protect.overlaps('/repos/app', '/repos/app/run.py'))

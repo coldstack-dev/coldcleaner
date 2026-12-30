@@ -7,12 +7,12 @@ import tarfile
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-from . import locking, hosts
+from . import hosts, locking, reclaim_probe, scan_cache
 
 
 @dataclass(frozen=True)
@@ -27,9 +27,10 @@ class Record:
     file_count: int
     status: str
     matches: tuple[str, ...] = field(default=(), compare=False)
+    receipt_sha256: str | None = field(default=None, compare=False)
 
 
-_COLUMNS = [item.name for item in fields(Record) if item.name != "matches"]
+_COLUMNS = [item.name for item in fields(Record) if item.name not in ("matches", "receipt_sha256")]
 
 
 def _configured(name):
@@ -72,22 +73,63 @@ def _index_lock(root, deadline=None):
         yield
 
 
-def _read_index(root):
+def _run_under_read_lock(root, action):
+    """Run a read-only action synchronized with _index_lock without creating .index.lock.
+
+    If .index.lock already exists, acquires a shared flock so concurrent writers
+    holding an exclusive flock must finish (commit or roll back) first.
+    If .index.lock does not exist yet, runs optimistically without creating files;
+    if a first writer creates .index.lock during the read (even if the read raises
+    an OSError from a mid-rollback unlink), discards the tentative result and
+    retries under a shared flock.
+    """
+    lock_path = root / ".index.lock"
+    while True:
+        try:
+            stream = lock_path.open("r")
+        except FileNotFoundError:
+            try:
+                result = action()
+            except OSError:
+                if lock_path.exists():
+                    continue
+                raise
+            if lock_path.exists():
+                continue
+            return result
+        with stream:
+            locking.lock(stream, shared=True)
+            return action()
+
+
+def _parse_index(index):
+    with index.open(newline="", encoding="utf-8") as stream:
+        return list(_index_records(stream))
+
+
+def _index_records(stream):
+    reader = csv.DictReader(stream)
+    if reader.fieldnames != _COLUMNS:
+        raise ValueError("unexpected INDEX.csv columns")
+    for row in reader:
+        for key in ("original_bytes", "archive_bytes", "file_count"):
+            row[key] = int(row[key])
+        if row["status"] not in {"stored", "expired", "restored"}:
+            raise ValueError("unexpected archive status")
+        yield Record(**row)
+
+
+def _read_index(root, *, use_cache=True, cache=None):
+    root = Path(root)
     index = root / "INDEX.csv"
+    active_cache = None
+    if use_cache:
+        active_cache = cache if cache is not None else scan_cache.current()
+    if active_cache is not None:
+        return active_cache.read_index(root, index, _parse_index, Record)
     if not index.exists():
         return []
-    with index.open(newline="", encoding="utf-8") as stream:
-        reader = csv.DictReader(stream)
-        if reader.fieldnames != _COLUMNS:
-            raise ValueError("unexpected INDEX.csv columns")
-        records = []
-        for row in reader:
-            for key in ("original_bytes", "archive_bytes", "file_count"):
-                row[key] = int(row[key])
-            if row["status"] not in {"stored", "expired", "restored"}:
-                raise ValueError("unexpected archive status")
-            records.append(Record(**row))
-        return records
+    return _parse_index(index)
 
 
 def _sync_directory(path):
@@ -136,6 +178,14 @@ def _write_index(root, records):
             temporary.unlink(missing_ok=True)
 
 
+class StreamError(RuntimeError):
+    def __init__(self, stderr, producer, consumer):
+        super().__init__("archive stream failed: " + stderr)
+        self.stderr = stderr
+        self.producer = producer
+        self.consumer = consumer
+
+
 def _pipe(producer, consumer):
     processes = []
     with tempfile.TemporaryFile() as errors:
@@ -148,7 +198,7 @@ def _pipe(producer, consumer):
             codes = [process.wait() for process in reversed(processes)]
             if any(codes):
                 errors.seek(0)
-                raise RuntimeError("archive stream failed: " + errors.read().decode(errors="replace"))
+                raise StreamError(errors.read().decode(errors="replace"), codes[1], codes[0])
         finally:
             for process in processes:
                 if process.stdout is not None:
@@ -254,7 +304,7 @@ def archive(host, path, *, apply=False, nas_root, level=None):
             raise RuntimeError("archive verification failed: source size or file count changed")
         record = replace(record, archive_path=str(final), archive_bytes=partial.stat().st_size)
         with _index_lock(root):
-            records = _read_index(root)
+            records = _read_index(root, use_cache=False)
             while any(item.id == record.id for item in records):
                 record = replace(record, id=uuid.uuid4().hex[:12])
             os.replace(partial, final)
@@ -279,38 +329,133 @@ def archive(host, path, *, apply=False, nas_root, level=None):
         if marker:
             hosts.run(host, "rm -f -- " + shlex.quote(marker), check=False)
         partial.unlink(missing_ok=True)
-        if not indexed and not any(item.id == record.id for item in _read_index(root)):
+        if not indexed and not any(item.id == record.id for item in _read_index(root, use_cache=False)):
             final.unlink(missing_ok=True)
             manifest.unlink(missing_ok=True)
 
 
-def _archive_path(root, record):
+def _archive_path(root, record, inside=None):
     path = Path(record.archive_path)
     if not path.is_absolute():
         path = root / path
-    if not path.resolve().is_relative_to(root.resolve()):
+    resolved = path.resolve()
+    if inside is not None and str(resolved).startswith(inside):
+        return path
+    if not resolved.is_relative_to(root.resolve()):
         raise ValueError("archive path escapes NAS root")
     return path
+
+
+def _archive_paths(root, records):
+    resolved_root = root.resolve()
+    inside = os.path.join(resolved_root, "")
+    paths = [_archive_path(root, record, inside) for record in records]
+    if root.resolve() != resolved_root:
+        return [_archive_path(root, record) for record in records]
+    return paths
 
 
 def _manifest_path(path):
     return path.with_name(path.name.removesuffix(".tar.zst") + ".files.txt")
 
 
-def find(term, nas_root):
+def _read_manifest_file(manifest):
+    return manifest.read_text(encoding="utf-8").splitlines()
+
+
+MANIFEST_BATCH_BYTES = 4 * 1024**2
+
+
+def _matching_members(root, paths, term, cache):
+    matched, live, batch = {}, [], []
+    size = 0
+
+    def search():
+        for key, members in cache.read_manifests(root, batch, _read_manifest_file, prune=False).items():
+            matched[key] = tuple(name for name in members or () if term in name.casefold())
+        batch.clear()
+
+    for path in dict.fromkeys(paths):
+        stamp = scan_cache.file_stamp(path)
+        if stamp and stamp[2] > MANIFEST_BATCH_BYTES:
+            cache.stats.misses += 1
+            with path.open(encoding='utf-8') as stream:
+                matched[str(path)] = tuple(name for line in stream if term in (name := line.rstrip('\n')).casefold())
+            continue
+        if stamp:
+            live.append(path)
+        length = stamp[2] if stamp else 0
+        if len(batch) >= scan_cache.SQLITE_CHUNK or size + length > MANIFEST_BATCH_BYTES:
+            search()
+            size = 0
+        batch.append(path)
+        size += length
+    if batch:
+        search()
+    return matched, live
+
+
+def list_records(nas_root, *, use_cache=True, cache=None):
     root = Path(nas_root)
     if not root.exists():
+        active = (cache if cache is not None else scan_cache.current()) if use_cache else None
+        if active is not None:
+            active.prune_archive_store(root, ())
+        return []
+    if cache is not None:
+        cm = nullcontext(cache)
+    elif not use_cache:
+        cm = scan_cache.ArchiveScanCache(enabled=False, forbidden_roots=(root,))
+    elif (ambient := scan_cache.current()) is not None:
+        cm = nullcontext(ambient)
+    else:
+        cm = scan_cache.ArchiveScanCache(enabled=True, forbidden_roots=(root,))
+    with cm as active_cache:
+        return _run_under_read_lock(root, lambda: _read_index(root, cache=active_cache))
+
+
+def find(term, nas_root, *, use_cache=True, cache=None):
+    root = Path(nas_root)
+    if not root.exists():
+        active = (cache if cache is not None else scan_cache.current()) if use_cache else None
+        if active is not None:
+            active.prune_archive_store(root, ())
         return []
     term = term.casefold()
-    with _index_lock(root):
+    if cache is not None:
+        cm = nullcontext(cache)
+    elif not use_cache:
+        cm = scan_cache.ArchiveScanCache(enabled=False, forbidden_roots=(root,))
+    elif (ambient := scan_cache.current()) is not None:
+        cm = nullcontext(ambient)
+    else:
+        cm = scan_cache.ArchiveScanCache(enabled=True, forbidden_roots=(root,))
+    with cm as active_cache:
+        def _read_consistent():
+            records = _read_index(root, cache=active_cache)
+            archive_paths = _archive_paths(root, records)
+            manifest_paths = [_manifest_path(path) for path in archive_paths]
+            matches, live = _matching_members(root, manifest_paths, term, active_cache)
+            return records, archive_paths, manifest_paths, matches, live
+
+        records, archive_paths, manifest_paths, matched, live_manifests = _run_under_read_lock(root, _read_consistent)
+        active_cache.prune_scope(root, "manifest", live_manifests)
+        active_cache.prune_archive_store(root, records, archive_paths=archive_paths, prune_manifests=False)
         found = []
-        for record in _read_index(root):
-            manifest = _manifest_path(_archive_path(root, record))
-            members = manifest.read_text(encoding="utf-8").splitlines() if manifest.exists() else []
-            matches = tuple(member for member in members if term in member.casefold())
+        for record, manifest in zip(records, manifest_paths):
+            matches = matched[str(manifest)]
             if matches or term in record.source_path.casefold() or term in record.archive_path.casefold():
                 found.append(replace(record, matches=matches))
         return found
+
+
+def _run_new(run, *args, **options):
+    try:
+        return run(*args, **options)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 73:
+            raise FileExistsError(reclaim_probe.RESTORE_EXISTS) from error
+        raise
 
 
 def restore(id, nas_root, *, to=None, member=None, to_host=None):
@@ -318,7 +463,7 @@ def restore(id, nas_root, *, to=None, member=None, to_host=None):
     if not root.exists():
         raise LookupError(f"no archive with id {id!r}")
     with _index_lock(root):
-        records = _read_index(root)
+        records = _read_index(root, use_cache=False)
         record = next((item for item in records if item.id == id), None)
         if record is None:
             raise LookupError(f"no archive with id {id!r}")
@@ -327,15 +472,17 @@ def restore(id, nas_root, *, to=None, member=None, to_host=None):
         archive_path = _archive_path(root, record)
         if to_host is not None and to is None:
             raise ValueError('cross-host recovery requires an explicit destination path')
+        from . import reclaim
         if archive_path.with_suffix('.sha256.json').exists():
             if to_host is not None:
                 raise ValueError('cross-host recovery is only supported for legacy archives')
-            from . import reclaim
             host = _configured(record.host)
             reclaim.restore_archive(host, record, archive_path, to=to, member=member)
             records = [replace(item, status='restored') if item.id == id else item for item in records]
             _write_index(root, records)
             return replace(record, status='restored')
+        if archive_path.name == record.id + '.tar.zst' and archive_path.parent.name == record.id:
+            raise ValueError('verified archive receipt is missing')
         host = _host(to_host if to_host is not None else record.host)
         if to_host is not None and host.kind != 'posix':
             raise ValueError('recovery host must be POSIX')
@@ -369,12 +516,7 @@ def restore(id, nas_root, *, to=None, member=None, to_host=None):
         parent = shlex.quote(str(target.parent))
         setup = (f"set -eu; if test -e {quoted} || test -L {quoted}; then exit 73; fi; "
                  f"mkdir -p {parent}; mktemp -d {shlex.quote(str(target.parent / '.coldcleaner-restore.XXXXXXXX'))}")
-        try:
-            staging = hosts.run(host, setup).stdout.decode().strip()
-        except subprocess.CalledProcessError as error:
-            if error.returncode == 73:
-                raise FileExistsError(f"restore destination already exists: {target}") from error
-            raise
+        staging = _run_new(hosts.run, host, setup).stdout.decode().strip()
         try:
             extraction = PurePosixPath(staging) / "archive" if dependencies else PurePosixPath(staging)
             command = f"tar -C {shlex.quote(str(extraction))} -xpf -"
@@ -391,14 +533,8 @@ def restore(id, nas_root, *, to=None, member=None, to_host=None):
                 destination = published / member_path
                 hosts.run(host, f"set -e; mkdir -p {shlex.quote(str(destination.parent))}; "
                           f"mv -- {shlex.quote(str(extraction / member_path))} {shlex.quote(str(destination))}")
-            staged = shlex.quote(str(published / original.name))
-            if target.name != original.name:
-                renamed = shlex.quote(str(published / target.name))
-                hosts.run(host, f"mv -- {staged} {renamed}")
-                staged = renamed
-            publish = (f"set -euo pipefail; test ! -e {quoted}; test ! -L {quoted}; "
-                       f"mv -n -- {staged} {parent}/; test ! -e {staged}; test ! -L {staged}")
-            hosts.run(host, publish)
+            _run_new(hosts.python_run, host, reclaim.SOURCE, dict(
+                operation="restore-publish", path=str(published / original.name), to=str(target)), timeout=3600)
             records = [replace(item, status="restored") if item.id == id else item for item in records]
             _write_index(root, records)
         finally:

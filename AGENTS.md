@@ -6,7 +6,8 @@ Agent guide for installing and running Coldcleaner. Dry-run is the default: noth
 
 - **Install (Python 3.14+):** `uv tool install git+https://github.com/coldstack-dev/coldcleaner@v0.3.3` (or `uv tool install .` from a clone).
 - **Check prerequisites:** `coldcleaner doctor --json` and `coldcleaner check-rules --json`
-- **Inspect disk & last report:** `coldcleaner status --host local`
+- **Inspect disk & last report:** `coldcleaner status --host local --json` (add `--local` for local-policy hosts)
+- **Read-only MCP server (stdio):** `coldcleaner mcp` (`cleaner_status`, `cleaner_top`, `cleaner_find_archives`, `cleaner_metrics`, `cleaner_leases`, `cleaner_doctor`, `cleaner_check_rules`)
 - **Preview cleanup (dry run):** `coldcleaner reclaim --host local --json` (add `--no-gh` to skip GitHub PR queries)
 - **Preview CoW worktree dedupe (dry run):** `coldcleaner reflink --json /path/to/roots` (Linux Btrfs/XFS apply; APFS dry-run only)
 
@@ -15,7 +16,7 @@ Agent guide for installing and running Coldcleaner. Dry-run is the default: noth
 | Mode | `0` | `1` | `2` | `3` |
 | --- | --- | --- | --- | --- |
 | Text (`reclaim`) | Completed | Failed / no host completed | Refused / invalid args or rules | Attention (disk `>= alert_pct`, isolated outage, limit, or uncovered apply) |
-| `--json` (`reclaim`, `doctor`, `check-rules`) | `ok` | `attention` or `refused` | `incomplete` (invalid args or runtime error) | — |
+| `--json` (`reclaim`, `status`, `doctor`, `check-rules`) | `ok` | `attention` or `refused` | `incomplete` (invalid args or runtime error) | — |
 
 ## Approval rules
 

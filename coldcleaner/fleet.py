@@ -7,6 +7,7 @@ import socket
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 
 from . import collect, locking, metrics, reclaim, report, report_files, rules
@@ -48,14 +49,22 @@ def held_now(rows, directory, collected):
     return found
 
 
-def reclaimed(rows, since, runs):
+def action_summary(rows, since, runs, current):
     found = defaultdict(int)
+    latest = {}
     until = runs[-1][0] if runs else None
-    for row in rows:
-        if (until and row['tier'] in metrics.TIERS and report.acted(row)
-                and (since is None or row['at'] > since) and row['at'] <= until):
+    for sequence, row in enumerate(rows):
+        if row['tier'] not in metrics.TIERS or row['action'] == 'error':
+            continue
+        if until and report.acted(row) and (since is None or row['at'] > since) and row['at'] <= until:
             found[row['host']] += row['bytes']
-    return found
+        marker = current.get(row['host'])
+        if marker is not None and (row['at'] > marker[0] or report.action_line(row) not in marker[1]):
+            continue
+        key = row['host'], row['tier'], row['path']
+        if key not in latest or row['at'] >= latest[key][0]:
+            latest[key] = row['at'], sequence, row
+    return found, [row for _, _, row in sorted(latest.values())]
 
 
 def sparkline(values):
@@ -159,15 +168,19 @@ def managed_section(directory, collected, names, now, host_rules):
     return lines
 
 
-def policy_cells(host_rules):
+def policy_cells(host_rules, inactive=False):
     if host_rules is None:
         return ['not configured', '', '']
-    overrides = [f'{pattern} {days} days' for pattern in rules.archive_patterns(host_rules)
+    note = ' (inactive)' if inactive else ''
+    overrides = [f'{pattern} {days} days{note}' for pattern in rules.archive_patterns(host_rules)
                  if (days := rules.archive_entry(host_rules, pattern)['days']) is not None]
     return [len(host_rules.get('roots', [])), len(rules.archive_patterns(host_rules)), ', '.join(overrides) or 'none']
 
 
 def policy(config):
+    if 'wait_period_days' in config:
+        return (f"Policy: live = {', '.join(config['live']) or 'none'}; worktree and archive idle {config['wait_period_days']} days "
+                '(wait_period_days replaces the tier, merged, archive entry and temp-folder windows).')
     merged = min(config['worktree_idle_days'], reclaim.WORKTREE_MERGED_DAYS)
     return (f"Policy: live = {', '.join(config['live']) or 'none'}; worktree idle {config['worktree_idle_days']} days "
             f"({merged} once merged); archive idle {config['archive_idle_days']} days (at least 7 for system temp folders).")
@@ -248,18 +261,24 @@ def waiting(directory, config, rows, held, collected):
         if row['tier'] in metrics.TIERS and row['action'] != 'error':
             latest[row['host'], row['tier'], row['path']] = row
     state = read_snapshot(directory)
-    lines = ['## Waiting list', '', 'Owner is not recorded by cleanup; confirm the owner before acting.', '',
-             'Latest host report actions, including unsized safety holds. Hosts without a snapshot use the action log.', '',
-             '| Host | Path | Reason | Owner | Approve command or next action |', '| --- | --- | --- | --- | --- |']
+    lines = ['## Waiting list', '']
+    for host, entry in state.items():
+        if host not in collected:
+            lines.extend(f'- {report.cell(host)} — {report.cell(line)}' for line in report.highlights(entry['rows']))
+    lines.extend(['', 'Confirm the owner before acting.', '',
+                  f'Up to {TOP} largest holds and {TOP} approval requests per host. '
+                  'See the run report, plan and waiting.json for details.', '',
+                  '| Host | Path | Reason | Owner | Approve command or next action |', '| --- | --- | --- | --- | --- |'])
     for host, entry in state.items():
         if host in collected:
             continue
         latest = {key: row for key, row in latest.items() if key[0] != host}
-        if entry['errors']:
+        if entry['errors'] or entry.get('managed_complete') is False:
             lines.append('| ' + report.cell(host) + ' | Scan incomplete | See run report | Unassigned | Rerun reclaim |')
         for row in entry['rows']:
             latest[host, row['tier'], row['path']] = dict(row, host=host)
-    for key, row in sorted(latest.items()):
+    shown = defaultdict(int)
+    for row in sorted(latest.values(), key=lambda row: (row['host'], -row['bytes'], row['path'])):
         if (row['host'] not in state or row['host'] in collected) and report.held(row) and row not in held[row['host']]:
             continue
         if row['tier'] not in metrics.TIERS:
@@ -267,9 +286,16 @@ def waiting(directory, config, rows, held, collected):
         gated = row.get('approval', False) and row['action'].startswith('would ')
         if row['action'] != 'skip' and not gated:
             continue
+        if shown[row['host'], gated] >= TOP:
+            continue
+        shown[row['host'], gated] += 1
         reason = report.held(row)
         command = report.HELD.get(reason, 'Resolve the reported hold; approval cannot override safety checks')
-        if gated:
+        if gated and row.get('local_policy') in ('outside', 'unknown'):
+            command = 'Check the host-local policy and preview again. Approval cannot override it.'
+        elif gated and (not config['live'] or row['tier'] in rules.AGENT_TIERS and row['tier'] not in config['live']):
+            command = 'Preview only. Enable this tier with verified storage and run a fresh preview before approval.'
+        elif gated:
             entry = state.get(row['host'], {})
             if (entry.get('plan') and entry.get('rules_sha256') == config.get('rules_sha256')
                     and reclaim.ITEM_ID.fullmatch(row.get('id', ''))):
@@ -356,14 +382,9 @@ def render(config, now=None, *, retained_since=None):
     since, runs = recent_runs(directory, collected.items())
     if since is None and runs and retained_since is not None:
         since = min(retained_since, runs[0][0])
-    rows = metrics.actions(directory)
     current = current_collected(collected)
-    current_rows = []
-    for row in rows:
-        marker = current.get(row['host'])
-        if marker is None or (row['at'] <= marker[0] and report.action_line(row) in marker[1]):
-            current_rows.append(row)
-    held, acted = held_now(current_rows, directory, current), reclaimed(rows, since, runs)
+    acted, current_rows = action_summary(metrics.actions(directory), since, runs, current)
+    held = held_now(current_rows, directory, current)
     names = [name for name, table in config['hosts'].items() if table['kind'] != 'wsl']
     names += sorted(({name for _, usage in runs for name in usage} | set(held) | set(acted)) - set(names))
     window = f'the last {len(runs)} reclaim --apply runs (from {runs[0][0]:%Y-%m-%d})' if runs else 'no reclaim --apply runs yet'
@@ -380,7 +401,8 @@ def render(config, now=None, *, retained_since=None):
     for name in names:
         values = [usage[name][1][0] for _, usage in runs if name in usage]
         cells = [name, *disk_cells(values), metrics.gib(acted[name]), len(held[name]),
-                 metrics.gib(sum(row['bytes'] for row in held[name])), *policy_cells(config['hosts'].get(name))]
+                 metrics.gib(sum(row['bytes'] for row in held[name])),
+                 *policy_cells(config['hosts'].get(name), 'wait_period_days' in config)]
         lines.append('| ' + ' | '.join(map(report.cell, cells)) + ' |')
     lines.extend(managed_section(directory, collected, names, now, config['hosts']))
     if collected:
@@ -472,7 +494,7 @@ def prune(config, current_report, current_plan):
             state = read_snapshot(directory)
             if not isinstance(state, dict) or not all(isinstance(row, dict) for row in state.values()):
                 raise ValueError('invalid fleet snapshot')
-            rows = (*approvals.values(), *state.values(), *metrics.read_actions(directory))
+            rows = chain(approvals.values(), state.values(), metrics.iter_actions(directory))
             referenced_plans = set()
             for row in rows:
                 reference = row.get('plan')

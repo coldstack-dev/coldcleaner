@@ -8,9 +8,12 @@ import tomllib
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import hosts
+from . import hosts, regular_file, scan_cache
 
+MAX_RULES_BYTES = 1024 * 1024
 TIERS = ('worktree', 'clone', 'archive', 'rebuild')
+AGENT_TIERS = ('dehydrate', 'cold-archive')
+ALL_TIERS = TIERS + AGENT_TIERS
 REGENERABLE_NAMES = ('node_modules', '.venv', 'venv', 'target', 'dist', 'build', '__pycache__', '.cache', '.next')
 REMOVED_KEYS = ('hard_pct', 'project_idle_days', 'compact_idle_days', 'compact_weekday', 'nas_cap_gb', 'regenerable_paths')
 REMOVED_TIERS = ('github', 'project', 'compact')
@@ -23,12 +26,22 @@ def default_path(checkout=Path(__file__).resolve().parent.parent):
 DEFAULT_PATH = default_path()
 
 
+def agent_tier(config, host, tier):
+    return (host.name in config.get('agent_worktree_hosts', ()) and host.ssh is None and host.kind == 'posix'
+            and config.get('archive_before_delete', 'on') == 'on' and config.get('backup_copy_check', 'on') == 'on'
+            and (tier in config['live'] or tier in config.get('approval', ())))
+
+
+def protected_paths(host):
+    return host.get('protected', []) + host.get('report_only', [])
+
+
 TOP_LEVEL_KEYS = frozenset({
     'alert_pct', 'worktree_idle_days', 'archive_idle_days', 'abandoned_idle_days',
     'nas_root', 'local_archive_mount', 'report_dir', 'live', 'approval',
     'already_compressed_extensions', 'hosts', 'reclaim_hosts', 'collect_hosts', 'agent_worktree_hosts', 'actions_log_mb', 'manual_notes',
-    'max_items_per_run', 'max_gib_per_run', 'attention_note', 'memory_store',
-    'archive_before_delete', 'backup_copy_check', 'notes_vault', 'wait_period_days', 'quarantine_days',
+    'max_items_per_run', 'max_gib_per_run', 'attention_note', 'memory_store', 'report_only',
+    'archive_before_delete', 'backup_copy_check', 'notes_vault', 'wait_period_days', 'quarantine_days', 'agent_presets',
 })
 REQUIRED_KEYS = (
     'alert_pct', 'worktree_idle_days', 'archive_idle_days', 'live', 'nas_root', 'report_dir',
@@ -38,7 +51,7 @@ LOCAL_POLICY_KEYS = {'report_dir', 'archive_before_delete', 'live'}
 HOST_KEYS = frozenset({'roots', 'archive', 'shared_roots', 'protected', 'exclude', 'kind', 'ssh', 'distro',
                        'max_items_per_run', 'max_gib_per_run', 'managed_bytes_target'} | LOCAL_POLICY_KEYS)
 ARCHIVE_ENTRY_KEYS = ('path', 'days', 'backup', 'exclude', 'category', 'approval', 'preservation', 'age_days', 'children')
-APPROVAL_TIERS = ('worktree', 'clone', 'archive', 'rebuild')
+APPROVAL_TIERS = TIERS
 BACKUPS = ('nas', 'none-if-regenerable')
 CATEGORIES = ('scratch', 'test-output', 'artifact')
 PRESERVATION = ('sha256', 'summary')
@@ -66,7 +79,27 @@ class LocalHostError(ValueError):
 
 
 def load(path=DEFAULT_PATH, local=None, report_dir=None):
-    raw = Path(path).read_bytes()
+    return parse(regular_file.read(path, MAX_RULES_BYTES), local, report_dir)
+
+
+def agent_preview():
+    data = parse(b'''alert_pct = 80
+worktree_idle_days = 7
+archive_idle_days = 7
+report_dir = "~/.local/state/coldcleaner/agent-reports"
+nas_root = "~/.local/share/coldcleaner/archive"
+already_compressed_extensions = []
+live = []
+approval = ["dehydrate"]
+agent_worktree_hosts = ["local"]
+agent_presets = true
+[hosts."local"]
+kind = "posix"
+''')
+    return dict(data, agent_preview=True, no_cache=True)
+
+
+def parse(raw, local=None, report_dir=None):
     data = tomllib.loads(raw.decode())
     reject_cache_options(data)
     reject_legacy_options(data)
@@ -80,6 +113,11 @@ def load(path=DEFAULT_PATH, local=None, report_dir=None):
     host_rules = data['hosts']
     if not isinstance(host_rules, dict):
         raise ValueError(f'hosts must be a table, got {host_rules!r}')
+    inventory = data.get('report_only', {})
+    if not isinstance(inventory, dict):
+        raise ValueError('report_only must be a table of hosts and directory patterns')
+    if unknown := inventory.keys() - host_rules.keys():
+        raise ValueError(f'unknown report_only host: {sorted(unknown)[0]}')
     local_policy = {}
     for name, config in host_rules.items():
         if not isinstance(config, dict):
@@ -117,19 +155,25 @@ def load(path=DEFAULT_PATH, local=None, report_dir=None):
     live = data.get('live')
     if not isinstance(live, list):
         raise ValueError(f'live must be an array, got {live!r}')
+    known = ALL_TIERS if data.get('agent_worktree_hosts') else TIERS
     for index, tier in enumerate(live):
-        if tier not in TIERS:
-            raise ValueError(f'live[{index}]: unknown tier: {tier!r}; known tiers: {", ".join(TIERS)}')
+        if tier not in known:
+            raise ValueError(f'live[{index}]: unknown tier: {tier!r}; known tiers: {", ".join(known)}')
         if tier in live[:index]:
             raise ValueError(f'live[{index}]: repeated tier: {tier!r}')
     approval = data.setdefault('approval', [])
     if not isinstance(approval, list):
         raise ValueError(f'approval must be an array, got {approval!r}')
     for index, tier in enumerate(approval):
-        if tier not in APPROVAL_TIERS:
-            raise ValueError(f'approval[{index}]: unknown tier: {tier!r}; known tiers: {", ".join(APPROVAL_TIERS)}')
+        if tier not in known:
+            raise ValueError(f'approval[{index}]: unknown tier: {tier!r}; known tiers: {", ".join(known)}')
         if tier in approval[:index]:
             raise ValueError(f'approval[{index}]: repeated tier: {tier!r}')
+    if any(tier in live for tier in AGENT_TIERS):
+        if data.get('archive_before_delete') == 'off' or data.get('backup_copy_check') == 'off':
+            raise ValueError('dehydrate and cold-archive require archive_before_delete and backup_copy_check')
+    if 'rebuild' in live and ('dehydrate' in live or 'dehydrate' in approval):
+        raise ValueError('choose dehydrate or rebuild so a cache has just one removal policy')
     if local_policy:
         data.update(local_policy)
         for key in ('nas_root', 'local_archive_mount', 'attention_note', 'memory_store'):
@@ -183,6 +227,10 @@ def load(path=DEFAULT_PATH, local=None, report_dir=None):
         kind = config['kind']
         if kind not in ('posix', 'powershell', 'wsl'):
             raise ValueError(f'{name}.kind must be posix, powershell or wsl, got {kind!r}')
+        if name in inventory:
+            if kind != 'posix':
+                raise ValueError(f'report_only.{name} requires a POSIX host')
+            config['report_only'] = inventory[name]
         if kind not in ('posix', local_kind) and 'ssh' not in config:
             raise ValueError(f'{name}.ssh is required for {kind} hosts: the controller runs on Linux or macOS')
         if os.name == 'nt' and kind == 'posix' and 'ssh' not in config:
@@ -194,7 +242,7 @@ def load(path=DEFAULT_PATH, local=None, report_dir=None):
             if key in config:
                 positive_limit(f'{name}.{key}', config[key])
         registry[name] = hosts.Host(name, kind, None if name == local else config.get('ssh'), config.get('distro'))
-        for key in ('roots', 'archive', 'shared_roots', 'protected', 'exclude'):
+        for key in ('roots', 'archive', 'shared_roots', 'protected', 'exclude', 'report_only'):
             paths = config.get(key, [])
             if not isinstance(paths, list):
                 raise ValueError(f'{name}.{key} must be an array, got {paths!r}')
@@ -210,11 +258,18 @@ def load(path=DEFAULT_PATH, local=None, report_dir=None):
                     raise ValueError(f'{name}.{key}[{index}]: not an explicit absolute or home path: {path!r}')
                 if key in ('shared_roots', 'protected') and any(char in path for char in '*?['):
                     raise ValueError(f'{name}.{key}[{index}]: {key} must not contain globs')
+                if key == 'report_only':
+                    prefix = path.removesuffix('*')
+                    if (not path.startswith(('/', '~/')) or prefix.endswith('/')
+                            or any(char in prefix for char in '*?[$\\')
+                            or protected_location(path, kind, config.get('protected', []) + paths[:index])):
+                        raise ValueError(f'{name}.report_only[{index}]: expected a disjoint, unprotected POSIX path '
+                                         f'with at most one trailing wildcard: {path!r}')
                 if path_key(path) in [path_key(earlier) for earlier in paths[:index]]:
                     raise ValueError(f'{name}.{key}[{index}]: repeated path: {path!r}')
         for key in ('roots', 'archive'):
             for index, path in enumerate(archive_patterns(config) if key == 'archive' else config.get(key, [])):
-                location = protected_location(path, kind, config.get('protected', []))
+                location = protected_location(path, kind, protected_paths(config))
                 if location:
                     raise ValueError(f'{name}.{key}[{index}]: overlaps protected location {location!r}, got {path!r}')
     if local is not None and (local not in registry or registry[local].kind != local_kind):
@@ -230,6 +285,8 @@ def load(path=DEFAULT_PATH, local=None, report_dir=None):
         if not isinstance(name, str) or name not in registry:
             raise ValueError(f'reclaim_hosts[{index}]: unknown host: {name!r}; known hosts: {", ".join(sorted(registry))}')
     agent_hosts = data.get('agent_worktree_hosts', [])
+    if type(data.get('agent_presets', False)) is not bool or data.get('agent_presets') and not agent_hosts:
+        raise ValueError('agent_presets must be a boolean and requires agent_worktree_hosts when enabled')
     if not isinstance(agent_hosts, list):
         raise ValueError('agent_worktree_hosts must be an array of host names')
     for index, name in enumerate(agent_hosts):
@@ -348,14 +405,11 @@ def check_archive_entry(where, entry):
             raise ValueError(f'{where}.exclude[{index}]: not an explicit absolute or home path: {path!r}')
 
 
-def preservation_receipt(config, host, path, policy):
-    if 'memory_store' not in config:
-        raise ValueError('no preservation receipt: memory_store is not configured')
-    name = hashlib.sha256(f'{host}:{path}'.encode()).hexdigest() + '.json'
+def _load_preservation_receipt(receipt_path, name, memory_store, host, path, policy):
     try:
-        receipt = json.loads((Path(config['memory_store']) / name).read_text(encoding='utf-8'))
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
     except FileNotFoundError:
-        raise ValueError(f'no preservation receipt {name} in {config["memory_store"]}') from None
+        raise ValueError(f'no preservation receipt {name} in {memory_store}') from None
     except (OSError, ValueError):
         raise ValueError(f'invalid preservation receipt {name}') from None
     fields = {'schema_version', 'host', 'path', 'sha256', 'destination', 'verified_at'}
@@ -372,6 +426,22 @@ def preservation_receipt(config, host, path, policy):
         datetime.strptime(receipt['verified_at'], '%Y-%m-%dT%H:%M:%SZ')
     except ValueError:
         raise ValueError(f'invalid preservation receipt {name}: verified_at') from None
+    return receipt
+
+
+def preservation_receipt(config, host, path, policy, *, use_cache=True, cache=None):
+    if 'memory_store' not in config:
+        raise ValueError('no preservation receipt: memory_store is not configured')
+    memory_store = config['memory_store']
+    name = hashlib.sha256(f'{host}:{path}'.encode()).hexdigest() + '.json'
+    receipt_path = Path(memory_store) / name
+    loader = lambda target: _load_preservation_receipt(target, name, memory_store, host, path, policy)
+    active_cache = (cache if cache is not None else scan_cache.current()) if use_cache else None
+    if active_cache is None:
+        return loader(receipt_path)
+    receipt = active_cache.read_preservation_receipt(memory_store, receipt_path, loader)
+    if not isinstance(receipt, dict) or receipt.get('host') != host or receipt.get('path') != path:
+        raise ValueError(f'invalid preservation receipt {name} for {policy} policy')
     return receipt
 
 

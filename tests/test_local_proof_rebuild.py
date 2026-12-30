@@ -8,9 +8,10 @@ import subprocess
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from coldcleaner import cli, hosts, protect, reclaim, reclaim_probe, store, triage
+from coldcleaner import cli, disk, hosts, protect, reclaim, reclaim_probe, store, triage
 from tests import outside_git
 from tests import test_reclaim
 
@@ -85,6 +86,54 @@ class LocalProofTests(Fixture):
 
     def row(self, work):
         return next(row for row in self.entry.actions if row['path'] == str(work))
+
+    def test_denied_origin_read_is_a_sanitized_hold_even_for_merged_work(self):
+        _, work = self.worktree()
+        del self.engine.origin_listing
+        for message in (b'fatal: could not read Username for private-value: terminal prompts disabled',
+                        b'Permission denied (publickey). private-value',
+                        b'fatal: Authentication failed for private-value'):
+            with self.subTest(message=message):
+                self.entry.actions.clear()
+                denied = subprocess.CalledProcessError(128, 'git', stderr=message)
+                resolved = subprocess.CompletedProcess([], 0, GITHUB_ORIGIN.encode())
+                with patch.object(hosts, 'controller', side_effect=[resolved, denied]), \
+                        patch.object(protect, 'collect', return_value=self.protection):
+                    self.engine.worktrees()
+                row = self.row(work)
+                self.assertEqual(row['action'], 'skip', row)
+                self.assertIn('Git read access', row['reason'])
+                self.assertNotIn('private-value', str(row))
+                self.assertTrue(work.is_dir())
+                self.assertFalse(row.get('id'))
+
+    def test_denied_push_mirror_read_is_held_without_hiding_other_errors(self):
+        resolved = subprocess.CompletedProcess([], 0, GITHUB_ORIGIN)
+        for message, error, reason in (
+                ('Authentication failed for private-value', ValueError, 'Git read access'),
+                ('network unavailable at private-value', RuntimeError, 'selected push remote lookup failed')):
+            denied = subprocess.CalledProcessError(128, 'git', stderr=message)
+            with self.subTest(message=message), patch.object(subprocess, 'run', side_effect=[resolved, denied]):
+                with self.assertRaises((RuntimeError, ValueError)) as caught:
+                    self.engine.mirror_listing('example/repo', True)
+                self.assertIsInstance(caught.exception, error)
+                self.assertIn(reason, str(caught.exception))
+                self.assertNotIn('private-value', str(caught.exception))
+                self.assertNotIn(GITHUB_ORIGIN, self.engine.listings)
+
+    def test_gh_auth_failure_never_falls_back_to_local_ancestry_or_retries(self):
+        _, work = self.worktree()
+        denied = subprocess.CalledProcessError(4, 'gh', stderr=b'gh auth login private-value')
+        with patch.object(hosts, 'controller', side_effect=denied) as command, \
+                patch.object(protect, 'collect', return_value=self.protection), patch.object(time, 'sleep'):
+            self.engine.worktrees()
+        command.assert_called_once()
+        row = self.row(work)
+        self.assertEqual(row['action'], 'skip', row)
+        self.assertIn('gh auth status', row['reason'])
+        self.assertNotIn('private-value', str(row))
+        self.assertTrue(self.engine.github)
+        self.assertTrue(work.exists())
 
     def test_missing_gh_removes_merged_worktree_by_local_ancestry(self):
         repo, work = self.worktree()
@@ -251,6 +300,86 @@ class RebuildTests(Fixture):
         self.assertEqual([(row['action'], row['bytes']) for row in done], [('delete rebuildable cache', before)])
         self.assertFalse((self.root / 'nas').exists())
         self.assertEqual(json.loads((Path(self.config['report_dir']) / 'approvals.json').read_text()), {})
+
+    def linked_caches(self):
+        target, modules = self.cache('target', ('Cargo.toml',)), self.cache()
+        (target / 'debug/deps').mkdir()
+        (target / 'debug/deps/app-1').hardlink_to(target / 'debug/app')
+        store = self.root / 'package-store'
+        store.hardlink_to(modules / 'pkg/index.js')
+        self.idle()
+        return target, modules, store
+
+    def test_linked_cache_bytes_match_what_removal_releases(self):
+        target, modules, store = self.linked_caches()
+        once = {path: reclaim_probe.measure(str(path), time.monotonic() + 30)['bytes'] for path in (target, modules)}
+        expected = {str(target): once[target], str(modules): once[modules] - reclaim_probe.allocation(store.lstat())}
+        allocated = {str(path): reclaim_probe.tree(path, rebuild=True)['bytes'] for path in (target, modules)}
+        rows = self.approve_all()
+        self.assertEqual({row['path']: row['bytes'] for row in rows}, expected)
+        self.assertEqual({row['path']: row['allocated_bytes'] for row in rows}, allocated)
+        done = self.scan(apply=True)
+        self.assertEqual({row['path']: (row['action'], row['bytes']) for row in done},
+                         {path: ('delete rebuildable cache', size) for path, size in expected.items()})
+        self.assertEqual({row['path']: row['allocated_bytes'] for row in done}, allocated)
+        self.assertEqual(self.entry.acted_bytes, sum(expected.values()))
+        self.assertEqual((store.read_bytes(), store.stat().st_nlink), (BIG, 1))
+
+    def test_only_the_cache_with_outside_names_explains_its_kept_space(self):
+        target, modules, store = self.linked_caches()
+        size = reclaim_probe.allocation(store.lstat())
+        largest = [dict(path='node_modules/pkg/index.js', bytes=size, other_names=1)]
+        self.assertEqual({row['path']: row.get('linked_outside') for row in self.scan()},
+                         {str(target): None, str(modules): dict(files=1, bytes=size, largest=largest)})
+
+    def test_byte_cap_still_counts_blocks_kept_by_outside_names(self):
+        _, modules, store = self.linked_caches()
+        row = next(row for row in self.approve_all() if row['path'] == str(modules))
+        blocks = reclaim_probe.allocation(store.lstat())
+        self.assertLess(row['bytes'], blocks)
+        self.config['max_gib_per_run'] = blocks / 1024**3
+        row = next(row for row in self.scan(apply=True) if row['path'] == str(modules))
+        self.assertEqual((row['action'], row['reason']), ('skip', reclaim.LIMIT_REACHED))
+        self.assertTrue((modules / 'pkg/index.js').exists())
+
+    def test_linked_cache_over_the_byte_cap_raises_the_limit_alert(self):
+        target = self.cache('target', ('Cargo.toml',))
+        app = target / 'debug/app'
+        with app.open('wb') as stream:
+            stream.write(os.urandom(4 * 1024**2))
+            stream.flush()
+            os.fsync(stream.fileno())
+        (target / 'debug/deps').mkdir()
+        for index in range(260):
+            (target / f'debug/deps/app-{index}').hardlink_to(app)
+        (self.root / 'package-store').hardlink_to(app)
+        self.idle()
+        allocated = reclaim_probe.tree(target, rebuild=True)['bytes']
+        self.assertGreater(allocated, 1024**3)
+        planned, = self.approve_all()
+        self.assertLess(planned['bytes'], 4 * 1024**2)
+        self.config['max_gib_per_run'] = 1
+        entries = []
+
+        def cleaner(host, config, apply, protection, entry):
+            entries.append(entry)
+            self.engine.report, self.engine.apply = entry, apply
+            idle = dict.fromkeys(('worktrees', 'clones', 'archives', 'unlisted'), lambda: None)
+            return SimpleNamespace(rebuilds=self.engine.rebuilds, **idle)
+
+        output = io.StringIO()
+        with patch.object(cli.reclaim, 'Reclaimer', side_effect=cleaner), \
+                patch.object(disk, 'measure', return_value=disk.Usage(100, 20, 20)), \
+                patch.object(protect, 'collect', return_value=protect.Protection(self.host, str(self.root), set(), [])), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = cli.run(self.config, [self.host], apply=True)
+        entry, = entries
+        row, = entry.actions
+        self.assertEqual((row['action'], row['reason'], row['bytes']), ('skip', reclaim.LIMIT_REACHED, allocated))
+        self.assertEqual(code, 3, output.getvalue())
+        self.assertIn('coldcleaner: ATTENTION: test: deletion limit reached', output.getvalue())
+        self.assertEqual((entry.would_free, entry.acted_bytes), (0, 0))
+        self.assertTrue(app.exists())
 
     def test_apply_without_approval_keeps_cache(self):
         folder = self.cache()

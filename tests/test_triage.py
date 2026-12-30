@@ -1,12 +1,16 @@
+import contextlib
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-from coldcleaner import fleet, reclaim, report, rules
+from coldcleaner import cli, fleet, reclaim, reclaim_probe, report, rules
 
 GIB = 1024**3
 STALE = 'IN USE: work is neither merged nor closed at this head'
@@ -75,6 +79,21 @@ class TriageTests(unittest.TestCase):
         self.assertNotIn('/srv/example/scratch', output)
         self.assertEqual(self.approvals(), {})
 
+    def test_held_sizes_use_allocated_bytes_and_approval_uses_freeable_bytes(self):
+        path = self.reports / fleet.SNAPSHOT
+        state = json.loads(path.read_text())
+        for row in state['example']['rows']:
+            if row['path'] == self.old:
+                row['allocated_bytes'] = 4 * GIB
+        path.write_text(json.dumps(state))
+        code, output = self.triage()
+        self.assertEqual(code, 0, output)
+        self.assertIn('Held worktrees: 3 (8.00 GiB)', output)
+        self.assertIn(f'      2     5.00 GiB  {DIRTY}', output)
+        code, output = self.triage('--archive-older-than', '30', '--dry-run')
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"  {'a' * 16}    60d  1.00 GiB  example  {self.old}", output)
+
     def test_archive_older_than_lists_then_approves_only_old_abandoned_worktrees(self):
         code, output = self.triage('--archive-older-than', '30', '--dry-run')
         self.assertEqual(code, 0, output)
@@ -99,6 +118,44 @@ class TriageTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn('--archive-older-than', output)
         self.assertEqual(self.approvals(), {})
+
+    def test_interactive_requires_tty_and_previews_share_the_plan(self):
+        code, output = self.triage('--interactive', '--apply')
+        self.assertEqual(code, 2, output)
+        self.assertIn('needs a terminal', output)
+        code, output = self.triage('--interactive', '--json')
+        self.assertEqual(code, 0, output)
+        self.assertEqual([row['id'] for row in json.loads(output)['items']], ['a' * 16, 'b' * 16])
+        code, output = self.triage('--interactive', '--dry-run')
+        self.assertEqual(code, 0, output)
+        self.assertIn('Hold, lease and session checks passed at scan time.', output)
+        self.assertIn('Verified NAS copy required before removal', output)
+        self.assertEqual(self.approvals(), {})
+
+    def test_interactive_approval_keep_lease_and_quit_affect_only_chosen_items(self):
+        data = json.loads(self.plan.read_text())
+        folders = [self.root / name for name in ('approve', 'keep', 'lease', 'quit', 'untouched')]
+        for path in folders:
+            if path.name == 'lease':
+                path.write_text('artifact')
+            else:
+                path.mkdir()
+        data['items'] = [dict(data['items'][0], path=str(folder), id=f'{index:016x}')
+                         for index, folder in enumerate(folders)]
+        data['items'][2].update(tier='archive', reason='Copy to NAS')
+        self.plan.write_text(json.dumps(data))
+        command = ['triage', '--rules', str(self.config), '--interactive', '--apply']
+        output = io.StringIO()
+        with patch.object(sys.stdin, 'isatty', return_value=True), \
+                patch('builtins.input', side_effect=['a', 'k', 'k', 'l', '4h', 'q']), \
+                patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root)), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(command), 0, output.getvalue())
+            self.assertEqual([lease['path'] for lease in reclaim_probe.lease_list()], [str(folders[2])])
+        self.assertEqual([row['path'] for row in self.approvals().values()], [str(folders[0])])
+        self.assertEqual([folder for folder in folders if (folder / '.keep-local').exists()], [folders[1]])
+        self.assertIn('Use a lease to hold a file.', output.getvalue())
+        self.assertTrue(all(path.exists() for path in folders))
 
 
 if __name__ == '__main__':

@@ -173,6 +173,35 @@ class ReflinkDedupeTests(unittest.TestCase):
         self.assertEqual(result['skipped'].get('changed_during_reflink'), 1)
         self.assertEqual(result['relinked_files'], 2)
 
+    def test_independent_files_with_extra_links_are_held_in_preview_and_apply(self):
+        (self.root / 'alias-a').hardlink_to(self.main / 'large.bin')
+        (self.root / 'alias-b').hardlink_to(self.wt1 / 'sub/shared.dat')
+        with (patch.object(reflink, '_fideduperange_ioctl', side_effect=fake_fideduperange_same([])) as ioctl,
+              patch.object(reflink, 'extents_shared', return_value=False)):
+            for apply in (False, True):
+                result = reflink.dedupe([str(self.root)], apply=apply, backend_detector=lambda _: 'linux-fideduperange')
+                self.assertEqual(result['skipped'].get('hardlinked'), 2)
+                self.assertEqual(result['candidate_files'], 1)
+                self.assertEqual(result['reclaimable_bytes'], 16384)
+                self.assertEqual(result['reclaimed_bytes'], 16384 if apply else 0)
+            self.assertEqual(ioctl.call_count, 1)
+
+    def test_new_link_after_first_range_prevents_further_sharing(self):
+        def link_after_one(src_fd, buf):
+            dst_fd, offset, _, _, _ = struct.unpack_from('=qQQiI', buf, 24)
+            if not offset:
+                (self.root / 'alias').hardlink_to(self.wt1 / 'node_modules/pkg/index.js')
+            struct.pack_into('=qQQiI', buf, 24, dst_fd, offset, 4096, reflink.FILE_DEDUPE_RANGE_SAME, 0)
+
+        with (patch.object(reflink, '_fideduperange_ioctl', side_effect=link_after_one) as ioctl,
+              patch.object(reflink, 'extents_shared', return_value=False)):
+            result = reflink.dedupe([str(self.root)], apply=True, min_bytes=16384,
+                                    backend_detector=lambda _: 'linux-fideduperange')
+        self.assertEqual(ioctl.call_count, 1)
+        self.assertEqual(result['skipped'].get('hardlinked'), 1)
+        self.assertEqual(result['reclaimed_bytes'], 4096)
+        self.assertEqual(result['candidates'][0]['action'], 'partially reflinked')
+
     def test_linux_fideduperange_loops_across_partial_chunks(self):
         offsets = []
 
@@ -191,6 +220,40 @@ class ReflinkDedupeTests(unittest.TestCase):
         self.assertEqual(result['relinked_files'], 1)
         self.assertEqual(result['reclaimed_bytes'], 16384)
         self.assertEqual(offsets, [(0, 0, 16384), (4096, 4096, 12288), (8192, 8192, 8192), (12288, 12288, 4096)])
+
+    def test_reflink_retains_completed_ranges_when_a_later_chunk_fails(self):
+        for error, skip in ((reflink.FileChangedError('edited'), 'changed_during_reflink'),
+                            (reflink.LeasedError('held'), 'leased'),
+                            (reflink.UnsupportedReflinkError(errno.ENOTSUP, 'unsupported'), 'unsupported_filesystem'),
+                            (OSError(errno.EIO, 'disk error'), None),
+                            (reflink.SessionDiscoveryError(['missing inventory']), None)):
+            with self.subTest(error=type(error).__name__):
+                offsets = []
+
+                def stop_after_one(src_fd, buf):
+                    dst_fd, offset, _, _, _ = struct.unpack_from('=qQQiI', buf, 24)
+                    offsets.append(offset)
+                    if offset:
+                        raise error
+                    struct.pack_into('=qQQiI', buf, 24, dst_fd, offset, 4096, reflink.FILE_DEDUPE_RANGE_SAME, 0)
+
+                with (patch.object(reflink, '_fideduperange_ioctl', side_effect=stop_after_one),
+                      patch.object(reflink, 'extents_shared', return_value=False)):
+                    result = reflink.dedupe([str(self.root)], apply=True, min_bytes=16384,
+                                            backend_detector=lambda _: 'linux-fideduperange')
+                self.assertEqual(offsets, [0, 4096])
+                self.assertEqual(result['reclaimed_bytes'], 4096)
+                self.assertEqual(result['reclaimable_bytes'], 4096)
+                self.assertEqual(result['relinked_files'], 1)
+                self.assertEqual(result['candidate_files'], 1)
+                self.assertEqual(result['candidates'][0]['bytes'], 4096)
+                self.assertEqual(result['candidates'][0]['action'], 'partially reflinked')
+                self.assertNotIn('no files modified', reflink.render_text(result))
+                if skip:
+                    self.assertEqual(result['skipped'][skip], 1)
+                else:
+                    self.assertEqual(result['status'], 'incomplete')
+                    self.assertIn(str(error), result['errors'][0])
 
     def test_macos_apfs_reports_duplicates_in_dry_run_and_refuses_inplace_apply(self):
         target_files = [
@@ -341,6 +404,25 @@ class ReflinkDedupeTests(unittest.TestCase):
             self.assertEqual(res['skipped'].get('protected'), 2)
         self.assertEqual(calls, [])
 
+    def test_report_only_state_is_protected_even_for_positional_reflink_paths(self):
+        rules_path = self.root / 'rules.toml'
+        sample = (Path(__file__).resolve().parents[1] / 'rules.example.toml').read_text()
+        pattern = str(self.root / 'repo-wt*')
+        rules_path.write_text(sample.replace('report_only = {}', f'report_only = {{ local = [{json.dumps(pattern)}] }}'))
+        out = io.StringIO()
+        with patch.object(reflink, 'detect_backend', return_value='linux-fideduperange'), \
+                patch.object(reflink, 'extents_shared', return_value=False), patch('sys.stdout', out):
+            code = cli.main(['reflink', '--rules', str(rules_path), '--json', str(self.root)])
+        self.assertEqual(code, 0, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertEqual(result['skipped'].get('protected'), 1)
+        self.assertEqual(result['candidate_files'], 0)
+        roots = reflink._protected_roots([pattern])
+        self.assertTrue(reflink._is_protected(self.root / 'repo-wt-new' / 'file', roots))
+        self.assertFalse(reflink._is_protected(self.main, roots))
+        (self.root / 'repo-wt-link').symlink_to(self.main)
+        self.assertTrue(reflink._is_protected(self.main, reflink._protected_roots([pattern])))
+
     def test_cli_positional_apply_enforces_rules_protected_and_symlink_protected(self):
         cfg_dir = self.root / 'cfg'
         cfg_dir.mkdir()
@@ -352,7 +434,7 @@ class ReflinkDedupeTests(unittest.TestCase):
             f'nas_root = {json.dumps(str(cfg_dir / "nas"))}\n'
             f'report_dir = {json.dumps(str(cfg_dir / "reports"))}\n'
             'live = []\nalready_compressed_extensions = []\n'
-            f'[hosts.local]\nkind = "posix"\nroots = []\n'
+            f'[hosts."local"]\nkind = "posix"\nroots = []\n'
             f'protected = [{json.dumps(str(prot_link))}]\n',
             encoding='utf-8',
         )
@@ -651,7 +733,7 @@ class ReflinkDedupeTests(unittest.TestCase):
             f'nas_root = {json.dumps(str(cfg_dir / "nas"))}\n'
             f'report_dir = {json.dumps(str(cfg_dir / "reports"))}\n'
             'live = []\nalready_compressed_extensions = []\n'
-            f'[hosts.local]\nkind = "posix"\nroots = [{json.dumps(str(self.main))}]\n'
+            f'[hosts."local"]\nkind = "posix"\nroots = [{json.dumps(str(self.main))}]\n'
             f'protected = [{json.dumps(str(self.wt1))}]\n'
             '[hosts.win]\nkind = "powershell"\nssh = "win.example.invalid"\nroots = []\n',
             encoding='utf-8',

@@ -1,15 +1,18 @@
 import contextlib
 from contextlib import closing
 import ctypes
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import io
+from ipaddress import IPv4Address
 import json
 import ntpath
 import shutil
 import os
 import re
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -19,13 +22,14 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from coldcleaner import cli, disk, hosts, protect, reclaim, reclaim_probe, report, rules
+from coldcleaner import cli, disk, fleet, hosts, protect, reclaim, reclaim_probe, report, rules
 from coldcleaner import store
 from tests import outside_git
 
 outside_git.use()
 
 
+GITHUB_HOST = 'github.com'
 ORIGINAL_TRANSCRIPT = (b'{"type":"user","sessionId":"example","message":{"role":"user","content":"Visible question"}}\r\n'
                        b'{"type":"summary","summary":"Only in raw file"}\r\n')
 
@@ -72,6 +76,10 @@ class ReclaimTests(unittest.TestCase):
         self.read_threads = reclaim_probe.threads
         self.read_codex = getattr(reclaim_probe, 'codex_threads', None)
         self.read_claude = getattr(reclaim_probe, 'claude_threads', None)
+        self.read_cursor = getattr(reclaim_probe, 'cursor_threads', None)
+        self.read_opencode = getattr(reclaim_probe, 'opencode_threads', None)
+        self.read_antigravity = getattr(reclaim_probe, 'antigravity_threads', None)
+        self.read_windsurf = getattr(reclaim_probe, 'windsurf_threads', None)
         self.read_references = reclaim_probe.references
         self.read_drivers = getattr(reclaim_probe, 'drivers', None)
         for name, value in (('drivers', []), ('exited', False)):
@@ -85,7 +93,9 @@ class ReclaimTests(unittest.TestCase):
             except Exception as exc:
                 raise RuntimeError(str(exc)) from None
         for target, value in ((reclaim_probe, 'references'), (reclaim_probe, 'threads'), (reclaim_probe, 'codex_threads'),
-                              (reclaim_probe, 'claude_threads')):
+                              (reclaim_probe, 'claude_threads'), (reclaim_probe, 'cursor_threads'),
+                              (reclaim_probe, 'opencode_threads'), (reclaim_probe, 'antigravity_threads'),
+                              (reclaim_probe, 'windsurf_threads')):
             mock = patch.object(target, value, create=True, return_value=[])
             mock.start(); self.addCleanup(mock.stop)
         mock = patch.object(reclaim, 'probe', side_effect=local_probe)
@@ -100,6 +110,54 @@ class ReclaimTests(unittest.TestCase):
         except Exception as exc:
             return exc
         return None
+
+    def test_preview_matches_local_policy_once_and_never_authorizes_a_proposal(self):
+        policy = self.root / '.config/coldcleaner/local.json'
+        policy.write_text(json.dumps(dict(roots=[str(self.root / 'work')], archive=[str(self.root / 'out/*')])))
+        for relative, tier in (('work/task', 'cold-archive'), ('work-copy/task', 'clone'),
+                               ('out/one', 'archive'), ('out/one/nested', 'archive')):
+            path = self.root / relative
+            path.mkdir(parents=True)
+            self.entry.actions.append(dict(tier=tier, path=str(path), action='would archive', bytes=50, reason=''))
+        with patch.object(reclaim_probe, 'local_policy', wraps=reclaim_probe.local_policy) as reader:
+            self.engine.preview_policy()
+        reader.assert_called_once()
+        self.assertEqual([row['local_policy'] for row in self.entry.actions], ['matched', 'outside', 'matched', 'outside'])
+        policy.write_text('invalid')
+        self.engine.preview_policy()
+        self.assertTrue(all(row['local_policy'] == 'unknown' and 'id' not in row for row in self.entry.actions))
+        self.assertEqual(self.entry.would_free, 200)
+
+    def test_configured_inventory_is_visible_in_json_but_never_ranked_or_planned(self):
+        state = self.root / 'state/work-123'
+        state.mkdir(parents=True)
+        lock = state / 'active.lock'
+        lock.write_bytes(b'active')
+        self.config.update(live=[])
+        self.config['hosts']['test']['report_only'] = ['~/state/work-*']
+        code, result, _ = self.reclaim_main('--no-cache')
+        self.assertEqual(code, 0, result)
+        host, = result['hosts']
+        self.assertEqual(len(host['actions']), 1)
+        self.assertIn('overview', host)
+        action, = host['actions']
+        self.assertEqual((action['path'], action['action']), (str(state), 'report only'))
+        self.assertGreater(action['bytes'], 0)
+        self.assertEqual(host['overview']['inventory_bytes'], action['bytes'])
+        self.assertEqual(host['overview']['top_categories'], [])
+        self.assertEqual((host['would_free_bytes'], host['acted_bytes'], host['skipped']), (0, 0, 0))
+        self.assertEqual(json.loads(Path(result['plan']).read_text())['items'], [])
+        self.assertEqual(lock.read_bytes(), b'active')
+
+    def test_linked_report_only_state_fails_the_preview_without_contributing_to_coverage(self):
+        self.config.update(live=[])
+        self.config['hosts']['test']['report_only'] = ['~/state-*']
+        (self.root / 'state-link').symlink_to(self.root)
+        code, summary, _ = self.reclaim_main('--no-cache')
+        self.assertEqual((code, summary['status']), (2, 'incomplete'))
+        self.assertIn('Report-only inventory incomplete', summary['hosts'][0]['errors'][0])
+        self.assertFalse(report.dry_run_hosts(summary['report'], self.config['rules_sha256']))
+        self.assertEqual(json.loads(Path(summary['plan']).read_text())['items'], [])
 
     def git(self, path, *args):
         return subprocess.run(['git', '-C', str(path), *args], check=True, capture_output=True,
@@ -127,6 +185,116 @@ class ReclaimTests(unittest.TestCase):
             return reclaim.probe(self.host, 'repo', path=path, listing=listing), [], listing
         self.engine.proof = proof
         return repo, work
+
+    def test_selected_mirror_requires_current_tracking_ref_and_checks_origin_prs(self):
+        repo, work = self.worktree()
+        del self.engine.proof
+        self.config['push_remote'] = 'mirror'
+        remote = self.root / 'remote.git'
+        self.git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        listing = self.git(repo, 'ls-remote', str(remote))
+        self.git(repo, 'remote', 'set-url', 'origin', 'https://github.com/example/source.git')
+        self.git(repo, 'remote', 'add', 'mirror', 'https://github.com/example/mirror.git')
+        head = self.git(work, 'rev-parse', 'HEAD')
+        self.git(repo, 'update-ref', 'refs/remotes/fork/main', head)
+        with patch.object(self.engine, 'mirror_listing', return_value=listing) as lookup, \
+                patch.object(self.engine, 'pull_requests', return_value=[]) as prs:
+            state, _, _ = self.engine.proof(str(work), True)
+            self.assertFalse(state['published'])
+
+            self.git(repo, 'update-ref', 'refs/remotes/mirror/wrong-name', head)
+            state, _, _ = self.engine.proof(str(work), True)
+            self.assertFalse(state['published'])
+
+            self.git(repo, 'update-ref', 'refs/remotes/mirror/main', head)
+            prs.return_value = [dict(state='OPEN', headRefOid=head, url='https://github.com/example/source/pull/1')]
+            for url in ('https://github.com/example/mirror.git', f'git@{GITHUB_HOST}:example/mirror.git',
+                        f'ssh://git@{GITHUB_HOST}:22/example/mirror.git'):
+                with self.subTest(url=url):
+                    self.git(repo, 'remote', 'set-url', 'mirror', url)
+                    prs.reset_mock()
+                    state, requests, _ = self.engine.proof(str(work), True)
+                    self.assertTrue(state['published'])
+                    self.assertTrue(state['merged'])
+                    lookup.assert_called_with('example/mirror', True)
+                    self.assertEqual([call.args for call in prs.call_args_list],
+                                     [('example/mirror', 'done', head), ('example/source', 'done', head)])
+                    self.assertEqual(reclaim.completion(state, requests), 'IN USE: open pull request')
+            lookup.return_value = ''
+            prs.return_value = []
+            state, _, _ = self.engine.proof(str(work), True)
+            self.assertFalse(state['published'])
+
+    def test_selected_mirror_refuses_untrusted_addresses_before_lookup(self):
+        repo, work = self.worktree()
+        del self.engine.proof
+        self.config['push_remote'] = 'mirror'
+        remote = self.root / 'remote.git'
+        self.git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        listing = self.git(repo, 'ls-remote', str(remote))
+        self.git(repo, 'remote', 'set-url', 'origin', 'https://github.com/example/source.git')
+        self.git(repo, 'remote', 'add', 'mirror', 'https://github.com/example/mirror.git')
+        self.git(repo, 'update-ref', 'refs/remotes/mirror/main', self.git(work, 'rev-parse', 'HEAD'))
+        addresses = (
+            'https://localhost:8443/repo.git',
+            f'https://{IPv4Address(socket.INADDR_LOOPBACK)}:8443/repo.git',
+            'https://127.1/repo.git',
+            'https://2130706433/repo.git',
+            f'https://{IPv4Address(socket.INADDR_ANY)}/repo.git',
+            'https://[%s]/repo.git' % '::1',
+            'https://git.example.invalid/example/mirror.git',
+            'https://github.com:8443/example/mirror.git',
+            f'ssh://git@{GITHUB_HOST}:2222/example/mirror.git',
+            'git://github.com/example/mirror.git',
+        )
+        with patch.object(self.engine, 'mirror_listing', return_value=listing) as lookup, \
+                patch.object(self.engine, 'pull_requests', return_value=[]):
+            for url in addresses:
+                with self.subTest(url=url):
+                    self.git(repo, 'remote', 'set-url', 'mirror', url)
+                    with self.assertRaisesRegex(ValueError, 'selected push remote must use GitHub'):
+                        self.engine.proof(str(work), True)
+            lookup.assert_not_called()
+
+    def test_selected_mirror_holds_unpublished_work_and_refuses_local_or_ambiguous_urls(self):
+        repo, work = self.worktree()
+        del self.engine.proof
+        self.config['push_remote'] = 'mirror'
+        remote = self.root / 'remote.git'
+        listing = self.git(repo, 'ls-remote', str(remote))
+        self.git(repo, 'remote', 'add', 'mirror', str(remote))
+        with patch.object(self.engine, 'mirror_listing', return_value=listing) as lookup:
+            with self.assertRaisesRegex(ValueError, 'selected push remote must use GitHub'):
+                self.engine.proof(str(work))
+            lookup.assert_not_called()
+        self.git(repo, 'remote', 'set-url', 'mirror', 'https://github.com/example/mirror.git')
+        head = self.git(work, 'rev-parse', 'HEAD')
+        self.git(repo, 'update-ref', 'refs/remotes/mirror/main', head)
+        self.git(work, 'commit', '--allow-empty', '-m', 'local-only')
+        with patch.object(self.engine, 'mirror_listing', return_value=listing), \
+                patch.object(self.engine, 'pull_requests', return_value=[]):
+            state, _, _ = self.engine.proof(str(work), True)
+            self.assertFalse(state['published'])
+        self.git(repo, 'config', '--add', 'remote.mirror.url', 'https://github.com/example/other.git')
+        with self.assertRaisesRegex(ValueError, 'exactly one URL'):
+            self.engine.proof(str(work))
+
+    def test_approved_only_worktree_apply_requires_matching_item(self):
+        _, work = self.worktree()
+        self.config['approved_only'] = True
+        self.engine.worktrees()
+        row = next(row for row in self.entry.actions if row['path'] == str(work))
+        self.assertEqual((row['action'], row['approval']), ('would remove worktree', True))
+        plan = Path(self.config['report_dir']) / 'reviewed.plan.json'
+        plan.parent.mkdir()
+        reclaim.write_plan(plan, [self.entry], self.config['rules_sha256'])
+        self.engine.apply = True
+        with patch.object(protect, 'collect', return_value=self.protection):
+            self.engine.worktrees()
+            self.assertTrue(work.exists(), self.entry.actions)
+            reclaim.approve(self.config['report_dir'], plan, [row['id']])
+            self.engine.worktrees()
+        self.assertFalse(work.exists(), self.entry.actions)
 
     def test_removal_row_records_what_is_needed_to_restore_the_worktree(self):
         repo, work = self.worktree()
@@ -250,7 +418,7 @@ class ReclaimTests(unittest.TestCase):
                 self.assertIn(f'{connection}Cursor=next', run.call_args.args[0])
 
     def test_only_github_origins_name_a_repository(self):
-        for url in ['https://github.com/test/x', 'git@github.com:test/x.git', 'ssh://git@github.com/test/x']:
+        for url in ['https://github.com/test/x', f'git@{GITHUB_HOST}:test/x.git', f'ssh://git@{GITHUB_HOST}/test/x']:
             self.assertEqual(reclaim.repository(url), 'test/x')
         for url in ['https://github.com.evil/test/x', 'https://github.com@evil/test/x', 'file:///github.com/test/x', '/local/repo']:
             with self.assertRaisesRegex(ValueError, 'origin must be GitHub'):
@@ -569,11 +737,11 @@ class ReclaimTests(unittest.TestCase):
                 return None, error, calls
 
     def test_darwin_inventory_reads_open_files_and_command_lines_with_sudo(self):
-        lsof = Mock(returncode=0, stdout=b'p10\nfcwd\nn/Users/a/REPOS/app\nf3\nn*:22\nn/Users/a/log.txt\n', stderr=b'')
-        ps = Mock(returncode=0, stdout=b'/usr/bin/python3 /Users/a/job/run.py --out=/Users/a/out dir\n', stderr=b'')
+        lsof = Mock(returncode=0, stdout=b'p10\nfcwd\nn/Profiles/a/REPOS/app\nf3\nn*:22\nn/Profiles/a/log.txt\n', stderr=b'')
+        ps = Mock(returncode=0, stdout=b'/usr/bin/python3 /Profiles/a/job/run.py --out=/Profiles/a/out dir\n', stderr=b'')
         found, error, calls = self.read_darwin_references(lsof, ps)
         self.assertIsNone(error)
-        for expected in ('/Users/a/REPOS/app', '/Users/a/log.txt', '/Users/a/job/run.py', '/Users/a/out', '/Users/a/out dir'):
+        for expected in ('/Profiles/a/REPOS/app', '/Profiles/a/log.txt', '/Profiles/a/job/run.py', '/Profiles/a/out', '/Profiles/a/out dir'):
             self.assertIn(expected, found)
         self.assertNotIn('*:22', found)
         self.assertEqual([call.args[0][:3] for call in calls.call_args_list],
@@ -594,17 +762,17 @@ class ReclaimTests(unittest.TestCase):
                    b'      Output information may be incomplete.\n'
                    b'      assuming "dev=1000004" from mount table\n')
         found, error, _ = self.read_darwin_references(
-            Mock(returncode=0, stdout=b'n/Users/a/x\n', stderr=warning), Mock(returncode=0, stdout=b'', stderr=b''))
+            Mock(returncode=0, stdout=b'n/Profiles/a/x\n', stderr=warning), Mock(returncode=0, stdout=b'', stderr=b''))
         self.assertIsNone(error)
         self.assertIn('/Volumes/share', found)
-        self.assertIn('/Users/a/x', found)
+        self.assertIn('/Profiles/a/x', found)
 
     def test_darwin_inventory_rejects_unrecognised_lsof_diagnostics(self):
         for stderr in (b'lsof: WARNING: something else\n',
                        b'      Output information may be incomplete.\n'):
             with self.subTest(stderr=stderr):
                 found, error, _ = self.read_darwin_references(
-                    Mock(returncode=0, stdout=b'n/Users/a/x\n', stderr=stderr),
+                    Mock(returncode=0, stdout=b'n/Profiles/a/x\n', stderr=stderr),
                     Mock(returncode=0, stdout=b'', stderr=b''))
                 self.assertIsNone(found)
                 self.assertIsInstance(error, RuntimeError)
@@ -612,11 +780,11 @@ class ReclaimTests(unittest.TestCase):
 
     def test_darwin_inventory_decodes_escaped_lsof_filenames(self):
         found, error, _ = self.read_darwin_references(
-            Mock(returncode=0, stdout='n/Users/a/\\xe9\\x9b\\xaa/open.txt\n'.encode(), stderr=b''),
+            Mock(returncode=0, stdout='n/Profiles/a/\\xe9\\x9b\\xaa/open.txt\n'.encode(), stderr=b''),
             Mock(returncode=0, stdout=b'', stderr=b''))
         self.assertIsNone(error)
-        self.assertIn('/Users/a/\u96ea/open.txt', found)
-        self.assertIn('/Users/a/\\xe9\\x9b\\xaa/open.txt', found)
+        self.assertIn('/Profiles/a/\u96ea/open.txt', found)
+        self.assertIn('/Profiles/a/\\xe9\\x9b\\xaa/open.txt', found)
 
     def inventory_failure(self, platform, run):
         with patch.object(reclaim_probe.sys, 'platform', platform), patch.object(
@@ -807,10 +975,10 @@ class ReclaimTests(unittest.TestCase):
         return dict(ProcessId=pid, Name=name, ExecutablePath=None, CommandLine=None)
 
     def test_wsl_vm_is_inventoried_from_inside_each_running_distro(self):
-        scan = ['/mnt/c/Users/me/job/data', '/mnt/my drive/models', '/home/me/repo', '/mnt/c', '/work/out.bin', '/workshop', '/mnt/shared/plan.xlsx']
+        scan = ['/mnt/c/Profiles/me/job/data', '/mnt/my drive/models', '/srv/me/repo', '/mnt/c', '/work/out.bin', '/workshop', '/mnt/shared/plan.xlsx']
         running = 'Ubuntu\r\nUbuntu Dev\r\n'.encode('utf-16-le')
         found, calls = self.read_vm_references([self.vm('vmmemWSL')], scan, running=running)
-        self.assertEqual(found, ['C:\\Users\\me\\job\\data', 'I:\\models', 'C:\\', 'C:\\data\\my job\\out.bin',
+        self.assertEqual(found, ['C:\\Profiles\\me\\job\\data', 'I:\\models', 'C:\\', 'C:\\data\\my job\\out.bin',
                                  'S:\\Team Share\\plan.xlsx'] * 2)
         for distro in ('Ubuntu', 'Ubuntu Dev'):
             self.assertIn(['wsl.exe', '-d', distro, '-u', 'root', '-e', 'python3', '-', '/proc', '--by-namespace'], calls)
@@ -818,7 +986,7 @@ class ReclaimTests(unittest.TestCase):
     def test_wsl_container_paths_map_through_their_own_mount_namespace(self):
         container = '77 70 0:72 /src /workspace rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000\n'
         scan = [dict(mountinfo=self.MOUNTS, paths=['/workspace/app']),
-                dict(mountinfo=container, paths=['/workspace/app', '/mnt/c/Users/me'])]
+                dict(mountinfo=container, paths=['/workspace/app', '/mnt/c/Profiles/me'])]
         found, _ = self.read_vm_references([self.vm('vmmemWSL')], scan)
         self.assertEqual(found, ['C:\\src\\app'])
         rooted = '80 70 0:72 /share/box / rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000\n'
@@ -951,7 +1119,7 @@ class ReclaimTests(unittest.TestCase):
             self.read_vm_references([self.vm('vmmemCmZygote', 12500), session])
 
     def test_vm_names_with_a_readable_path_are_not_trusted(self):
-        rows = [dict(ProcessId=50, Name='vmmemWSL', ExecutablePath=r'C:\Users\me\vmmemWSL.exe', CommandLine=None)]
+        rows = [dict(ProcessId=50, Name='vmmemWSL', ExecutablePath=r'C:\Profiles\me\vmmemWSL.exe', CommandLine=None)]
         with self.assertRaisesRegex(RuntimeError, 'unreadable for process 50'):
             self.read_vm_references(rows)
 
@@ -989,6 +1157,23 @@ class ReclaimTests(unittest.TestCase):
         self.assertEqual(rows['busy'], ('skip', f'running process uses {scratch / "busy" / "data"}'))
         self.assertEqual(rows['recent'], ('skip', 'recent activity within 7 days'))
         self.assertEqual(rows['with-cache'], ('skip', f'package caches are excluded: {scratch / "with-cache" / "npm-cache"}'))
+
+    def test_linux_process_arguments_and_environment_keep_raw_path_bytes(self):
+        proc = self.root / 'proc/4242'
+        (proc / 'fd').mkdir(parents=True)
+        paths = [self.root / os.fsdecode(name) for name in (b'job-\xff data', b'work-\xfe tree')]
+        (proc / 'cmdline').write_bytes(b'tool\0--data=' + os.fsencode(paths[0]) + b'\0')
+        (proc / 'environ').write_bytes(b'CACHE=' + os.fsencode(paths[1]) + b'\0')
+        (proc / 'maps').touch()
+        result = subprocess.run([sys.executable, '-c', reclaim_probe.PROC_SCAN, str(proc.parent)],
+                                check=True, capture_output=True)
+        found = json.loads(result.stdout)
+        activity = reclaim_probe.ActivityPaths(dict(threads=[], references=found))
+        for path in paths:
+            self.assertIn(str(path), found)
+            with self.assertRaisesRegex(ValueError, 'running process uses'):
+                activity.check_references(path)
+            activity.check_references(os.fsencode(path).decode(errors='replace'))
 
     def test_posix_process_arguments_preserve_spaces(self):
         process = self.root / 'proc/4242'; (process / 'fd').mkdir(parents=True)
@@ -1579,8 +1764,8 @@ class ReclaimTests(unittest.TestCase):
                  'https://git.example.invalid/me/repo.git'),
                 (f'ssh://{userinfo}@git.example.invalid:2222/me/repo.git',
                  'ssh://git.example.invalid:2222/me/repo.git'),
-                ('fake-user@git.example.invalid:me/repo.git', 'git.example.invalid:me/repo.git'),
-                ('git@github.com:me/repo.git', 'https://github.com/me/repo'),
+                ('fake-user@localhost:me/repo.git', 'localhost:me/repo.git'),
+                (f'git@{GITHUB_HOST}:me/repo.git', 'https://github.com/me/repo'),
                 (f'https://{userinfo}@github.com/me/repo.git', 'https://github.com/me/repo'),
             ):
                 with self.subTest(expected=expected):
@@ -1824,6 +2009,28 @@ class ReclaimTests(unittest.TestCase):
                     lock.unlink()
         self.assertFalse(reclaim_probe.main(request)['dirty'])
 
+    def test_non_git_tool_lock_subdirs_under_git_dir_do_not_hold_worktree(self):
+        repo, work = self.worktree()
+        admin = Path(self.git(work, 'rev-parse', '--path-format=absolute', '--git-dir'))
+        request = dict(operation='repo', path=str(work))
+        for tool_lock in (
+            repo / '.git/coldverify/receipts.lock',
+            repo / '.git/vr-tmp/work/bun.lock',
+            admin / 'coldverify/receipts.lock',
+        ):
+            tool_lock.parent.mkdir(parents=True, exist_ok=True)
+            tool_lock.touch()
+        self.assertFalse(reclaim_probe.main(request)['dirty'])
+        # A real Git ref under a branch namespace with the same name still holds the worktree.
+        ref_lock = repo / '.git/refs/heads/coldverify/main.lock'
+        ref_lock.parent.mkdir(parents=True, exist_ok=True)
+        ref_lock.touch()
+        try:
+            with self.assertRaisesRegex(ValueError, 'Git transaction lock'):
+                reclaim_probe.main(request)
+        finally:
+            ref_lock.unlink()
+
     def test_unreadable_git_transaction_lock_state_holds_linked_worktree(self):
         repo, work = self.worktree()
         common = repo / '.git'
@@ -1845,15 +2052,21 @@ class ReclaimTests(unittest.TestCase):
                        listing=self.git(repo, 'ls-remote', 'origin'),
                        remote=self.git(repo, 'remote', 'get-url', 'origin'))
         lock = repo / '.git/refs/heads/main.lock'
-        check_holds = reclaim_probe.check_holds_above
+        real_tree = reclaim_probe.tree
+        tree_calls = 0
 
-        def acquire_lock(path):
-            check_holds(path)
-            lock.touch()
+        def acquire_lock(path, *args, **kwargs):
+            nonlocal tree_calls
+            tree_calls += 1
+            result = real_tree(path, *args, **kwargs)
+            if tree_calls == 2:
+                lock.touch()
+            return result
 
-        with patch.object(reclaim_probe, 'check_holds_above', side_effect=acquire_lock):
+        with patch.object(reclaim_probe, 'tree', side_effect=acquire_lock):
             with self.assertRaisesRegex(ValueError, 'Git transaction lock'):
                 reclaim_probe.main(request)
+        self.assertEqual(tree_calls, 2)
         self.assertTrue(work.is_dir())
 
     def test_abandoned_work_with_a_rebase_in_progress_stays_held(self):
@@ -2399,9 +2612,9 @@ class ReclaimTests(unittest.TestCase):
 
     def test_temp_retention_cache_exclusion_and_vm_disks_are_retained(self):
         self.assertEqual(reclaim.retention('/tmp/test-output', 4), 7)
-        self.assertEqual(reclaim.retention('C:\\Users\\user\\AppData\\Local\\Temp\\job', 4), 7)
+        self.assertEqual(reclaim.retention('C:\\Profiles\\user\\AppData\\Local\\Temp\\job', 4), 7)
         self.assertEqual(reclaim.retention('/evidence', 14), 14)
-        for path in ('/tmp/node-compile-cache', '/home/user/.cache/uv', 'C:\\Users\\user\\npm-cache'):
+        for path in ('/tmp/node-compile-cache', '/srv/user/.cache/uv', 'C:\\Profiles\\user\\npm-cache'):
             self.assertTrue(reclaim.package_cache(path))
         path = self.root / 'base.vhdx'; path.write_bytes(b'VM state')
         with self.assertRaisesRegex(ValueError, 'hypervisor dependency'):
@@ -2921,6 +3134,130 @@ class ReclaimTests(unittest.TestCase):
         self.entry.actions.clear()
         self.archive_now()
         self.assertEqual(self.entry.actions, [])
+
+    def test_quarantine_reports_held_bytes_and_purge_reports_released_bytes(self):
+        source = self.aged('linked', 31)
+        store = self.root / 'package-store'
+        store.hardlink_to(source / 'data')
+        once = reclaim_probe.measure(str(source), time.monotonic() + 30)['bytes']
+        expected = once - reclaim_probe.allocation(store.lstat())
+        allocated = reclaim_probe.tree(source)['bytes']
+        self.config.update(archive_before_delete='off')
+        self.config['hosts']['test']['archive'] = [str(source)]
+        self.archive_now()
+        row = self.entry.actions[-1]
+        held = Path(row['quarantine_path'])
+        self.assertEqual((row['bytes'], self.entry.acted_bytes), (allocated, 0))
+        self.entry.actions.clear()
+        with patch('time.time', return_value=time.time() + 8 * 86400):
+            self.archive_now()
+        row = self.entry.actions[-1]
+        self.assertEqual((row['action'], row['bytes']), ('purge quarantine', expected))
+        self.assertFalse(held.exists())
+        self.assertEqual(store.read_text(), 'linked')
+
+    def linked_payload(self, folder, days=31):
+        payload = folder / 'payload'
+        self.written(payload, 100_000)
+        (folder / 'alias').hardlink_to(payload)
+        (self.root / ('store-' + folder.name)).hardlink_to(payload)
+        stamp = time.time() - days * 86400
+        for path in (payload, folder):
+            os.utime(path, (stamp, stamp))
+
+    def allocated(self, path):
+        found = reclaim_probe.tree(path)
+        self.assertLess(found['freeable'], found['bytes'])
+        return found['bytes']
+
+    def assert_links_explained(self, path, folder, action):
+        row = next(row for row in self.entry.actions if row['path'] == str(path))
+        size = reclaim_probe.allocation((folder / 'payload').lstat())
+        name = str((folder / 'alias').relative_to(path.parent))
+        self.assertEqual((report.reported_action(row), row.get('linked_outside')),
+                         (action, dict(files=1, bytes=size, largest=[dict(path=name, bytes=size, other_names=1)])))
+        self.assertIn(f'| {path} | {size} | 1 | {name}: {size} bytes, 1 other name |', report.render([self.entry]))
+
+    def test_archive_and_quarantine_previews_name_files_linked_elsewhere(self):
+        source = self.aged('linked', 31)
+        self.linked_payload(source)
+        self.config['hosts']['test']['archive'] = [str(source)]
+        for setting, action in (('on', 'would archive and remove'), ('off', 'would quarantine')):
+            with self.subTest(action=action), patch.object(protect, 'collect', return_value=self.protection):
+                self.entry.actions.clear()
+                self.config['archive_before_delete'] = setting
+                self.engine.archives()
+                self.assert_links_explained(source, source, action)
+
+    def test_quarantined_links_stay_in_managed_storage_until_the_purge(self):
+        source = self.aged('held-links', 31)
+        self.linked_payload(source)
+        found = reclaim_probe.tree(source)
+        allocated, freeable = found['bytes'], found['freeable']
+        self.assertGreaterEqual(allocated - freeable, 200_000)
+        self.config.update(archive_before_delete='off')
+        self.config['hosts']['test'].update(archive=[str(source)], managed_bytes_target=freeable)
+        over, under = f'{allocated - freeable} bytes over', f'{freeable} bytes under'
+        for days, live, action, size, managed, acted, status in (
+                (0, 'worktree', 'would quarantine', freeable, allocated, 0, over),
+                (0, 'archive', 'quarantine', allocated, allocated, 0, over),
+                (1, 'archive', 'held in quarantine', allocated, allocated, 0, over),
+                (8, 'worktree', 'would purge', allocated, allocated, 0, over),
+                (8, 'archive', 'purge quarantine', freeable, 0, freeable, under)):
+            with self.subTest(action=action):
+                self.entry.actions.clear()
+                self.config['live'] = [live]
+                with patch('time.time', return_value=time.time() + days * 86400):
+                    self.archive_now()
+                row, = self.entry.actions
+                self.assertEqual((report.reported_action(row), row['bytes']), (action, size))
+                self.assertEqual(row.get('allocated_bytes', row['bytes']), allocated)
+                self.assertEqual(report.managed(self.entry), dict(bytes=managed, coverage='complete'))
+                self.assertEqual((self.entry.would_free, self.entry.acted_bytes), (0, acted))
+                report.write([self.entry], self.config['report_dir'], apply=True, rules_sha256='a' * 64, reclaim=True)
+                table = fleet.managed_section(self.config['report_dir'], {}, ['test'], datetime.now(timezone.utc),
+                                              self.config['hosts'])
+                self.assertIn(f'{freeable} bytes ({status})', table[-1])
+
+    def test_expired_quarantine_is_not_counted_as_freeable_before_the_purge(self):
+        source = self.aged('expired-links', 31)
+        self.linked_payload(source)
+        found = reclaim_probe.tree(source)
+        self.config.update(archive_before_delete='off')
+        self.config['hosts']['test']['archive'] = [str(source)]
+        self.archive_now()
+        later = time.time() + 8 * 86400
+        for apply, action, size in ((False, 'would purge', found['bytes']), (True, 'purge quarantine', found['freeable'])):
+            with self.subTest(action=action):
+                self.entry.actions.clear()
+                self.engine.apply = apply
+                with patch('time.time', return_value=later), patch.object(protect, 'collect', return_value=self.protection):
+                    self.engine.archives()
+                row, = self.entry.actions
+                self.assertEqual((row['action'], row['bytes']), (action, size))
+                self.assertEqual((self.entry.would_free, self.entry.acted_bytes), (0, size if apply else 0))
+                self.assertEqual(report.categories([self.entry])['scratch']['reclaimable_bytes'], size if apply else 0)
+
+    def test_archive_limit_skips_show_the_bytes_the_limit_counted(self):
+        sources = [self.aged(name, 31) for name in ('first', 'second')]
+        for source in sources:
+            self.linked_payload(source)
+        expected = {str(source): ('skip', reclaim.LIMIT_REACHED, self.allocated(source)) for source in sources}
+        self.config['hosts']['test'].update(archive=[str(source) for source in sources], max_gib_per_run=50_000 / 1024**3)
+        self.archive_now()
+        self.assertEqual({row['path']: (row['action'], row['reason'], row['bytes']) for row in self.entry.actions}, expected)
+        self.assertEqual(report.managed(self.entry)['bytes'], sum(size for *_, size in expected.values()))
+
+    def test_artifact_without_a_receipt_shows_its_allocated_bytes(self):
+        source = self.aged('transcripts', 31)
+        self.linked_payload(source)
+        self.config['hosts']['test']['archive'] = [dict(path=str(source), category='artifact')]
+        with patch.object(protect, 'collect', return_value=self.protection):
+            self.engine.archives()
+        row, = self.entry.actions
+        self.assertEqual((row['action'], row['bytes']), ('skip', self.allocated(source)))
+        self.assertIn('no preservation receipt', row['reason'])
+        self.assertEqual((report.managed(self.entry)['bytes'], self.entry.would_free), (row['bytes'], 0))
 
     def test_unrelated_rules_edit_allows_expired_quarantine_purge(self):
         source = self.aged('unrelated-rule', 31)
@@ -3549,6 +3886,121 @@ class ReclaimTests(unittest.TestCase):
         self.assertEqual(record.source_path, str(extra))
         listing = store._manifest_path(store._archive_path(Path(self.config['nas_root']), record)).read_text()
         self.assertIn('tool-copy/evidence/log\n', listing)
+
+    def test_git_proposals_leave_out_blocks_shared_with_outside_names(self):
+        _, extra = self.clones('tool', 'tool-copy')
+        linked = [path for path in extra.rglob('*') if path.is_file() and path.stat().st_nlink > 1]
+        self.assertTrue(linked)
+        rows = self.clone_run()
+        self.assertEqual(rows['tool-copy'][0], 'would remove clone', rows)
+        row = next(row for row in self.entry.actions if row['path'] == str(extra))
+        once = reclaim_probe.measure(str(extra), time.monotonic() + 30)['bytes']
+        self.assertEqual(row['bytes'], once - sum(reclaim_probe.allocation(path.lstat()) for path in linked))
+        self.assertEqual(self.entry.would_free, row['bytes'])
+
+    def test_worktree_proposal_leaves_out_blocks_shared_with_a_package_store(self):
+        _, work = self.worktree()
+        payload = work / 'evidence/payload'
+        payload.parent.mkdir()
+        self.written(payload, 100_000)
+        (self.root / 'package-store').hardlink_to(payload)
+        with patch.object(protect, 'collect', return_value=self.protection):
+            self.engine.worktrees()
+        row = next(row for row in self.entry.actions if row['path'] == str(work))
+        once = reclaim_probe.measure(str(work), time.monotonic() + 30)['bytes']
+        self.assertEqual((row['action'], row['bytes']),
+                         ('would remove worktree', once - reclaim_probe.allocation(payload.lstat())))
+        self.assertEqual(row['allocated_bytes'], self.allocated(work))
+        self.assertEqual(report.managed(report.HostReport('test', actions=[row]))['bytes'], self.allocated(work))
+
+    def test_worktree_preview_names_files_linked_elsewhere(self):
+        _, work = self.worktree()
+        (work / 'evidence').mkdir()
+        self.linked_payload(work / 'evidence')
+        with patch.object(protect, 'collect', return_value=self.protection):
+            self.engine.worktrees()
+        self.assert_links_explained(work, work / 'evidence', 'would remove worktree')
+
+    def test_abandoned_worktree_preview_names_files_linked_elsewhere(self):
+        _, work = self.abandoned_worktree()
+        self.linked_payload(work)
+        with patch.object(protect, 'collect', return_value=self.protection):
+            self.engine.worktrees()
+        self.assert_links_explained(work, work, 'would archive abandoned worktree')
+
+    def test_clone_preview_names_files_linked_elsewhere(self):
+        _, extra = self.clones('tool', 'tool-copy', no_hardlinks=True)
+        (extra / 'evidence').mkdir()
+        self.linked_payload(extra / 'evidence')
+        self.clone_run()
+        self.assert_links_explained(extra, extra / 'evidence', 'would remove clone')
+
+    def test_abandoned_worktree_proposal_keeps_its_allocated_bytes(self):
+        _, work = self.abandoned_worktree()
+        self.linked_payload(work)
+        with patch.object(protect, 'collect', return_value=self.protection):
+            self.engine.worktrees()
+        row = next(row for row in self.entry.actions if row['path'] == str(work))
+        self.assertEqual((row['action'], row['bytes'], row['allocated_bytes']),
+                         ('would archive abandoned worktree', reclaim_probe.tree(work)['freeable'], self.allocated(work)))
+
+    def test_linked_clone_stays_in_managed_storage_until_removal(self):
+        kept, extra = self.clones('tool', 'tool-copy')
+        (extra / 'evidence').mkdir()
+        self.linked_payload(extra / 'evidence')
+        self.config['live'] = ['clone']
+        self.clone_run()
+        allocated, freeable = self.allocated(extra), reclaim_probe.tree(extra)['freeable']
+        plan = Path(self.config['report_dir']) / 'one.plan.json'
+        plan.parent.mkdir(parents=True)
+        reclaim.write_plan(plan, [self.entry], None)
+        for action, held in (('would remove clone', allocated), ('remove clone', 0)):
+            with self.subTest(action=action):
+                rows = {row['path']: row for row in self.entry.actions}
+                row = rows[str(extra)]
+                self.assertEqual((row['action'], row['bytes'], row['allocated_bytes']), (action, freeable, allocated))
+                self.assertEqual(report.managed(self.entry)['bytes'], held + rows[str(kept)]['bytes'])
+            if held:
+                self.assertEqual(self.approve(plan, 'all')[0], 0)
+                self.clone_run(apply=True)
+        self.assertFalse(extra.exists())
+        self.assertEqual(self.entry.acted_bytes, freeable)
+
+    def test_clone_limit_skip_shows_the_bytes_the_limit_counted(self):
+        _, extra = self.clones('tool', 'tool-copy')
+        (extra / 'evidence').mkdir()
+        self.linked_payload(extra / 'evidence')
+        self.config['live'] = ['clone']
+        self.assertEqual(self.clone_run()['tool-copy'][0], 'would remove clone')
+        plan = Path(self.config['report_dir']) / 'one.plan.json'
+        plan.parent.mkdir(parents=True)
+        reclaim.write_plan(plan, [self.entry], None)
+        self.assertEqual(self.approve(plan, 'all')[0], 0)
+        self.config['max_gib_per_run'] = 50_000 / 1024**3
+        self.assertEqual(self.clone_run(apply=True)['tool-copy'], ('skip', reclaim.LIMIT_REACHED))
+        row = next(row for row in self.entry.actions if row['path'] == str(extra))
+        self.assertEqual(row['bytes'], self.allocated(extra))
+
+    def test_worktree_limit_skip_shows_the_bytes_the_limit_counted(self):
+        _, work = self.worktree()
+        (work / 'evidence').mkdir()
+        self.linked_payload(work / 'evidence')
+        self.config['max_gib_per_run'] = 50_000 / 1024**3
+        self.apply_worktrees()
+        row = next(row for row in self.entry.actions if row['path'] == str(work))
+        self.assertEqual((row['action'], row['reason'], row['bytes']),
+                         ('skip', reclaim.LIMIT_REACHED, self.allocated(work)))
+
+    def test_abandoned_worktree_limit_skip_shows_the_bytes_the_limit_counted(self):
+        _, work = self.abandoned_worktree()
+        self.linked_payload(work)
+        plan, items = self.abandoned_plan()
+        self.assertEqual(len(items), 1, items)
+        self.assertEqual(self.approve(plan, 'all')[0], 0)
+        self.config['max_gib_per_run'] = 50_000 / 1024**3
+        row = self.apply_worktrees()
+        self.assertEqual((row['path'], row['action'], row['reason'], row['bytes']),
+                         (str(work), 'skip', reclaim.LIMIT_REACHED, self.allocated(work)))
 
     def test_unapproved_redundant_clone_is_kept_even_when_live(self):
         _, extra = self.clones('tool', 'tool-copy')
@@ -4232,6 +4684,38 @@ class ReclaimTests(unittest.TestCase):
                                                     'OperationalError: no such column: cwd$'):
                 reclaim_probe.main(dict(operation='guard', path=str(self.root / 'old')))
 
+    def test_printed_preview_tells_a_precaution_from_a_busy_or_unprotected_path(self):
+        busy, idle = str(self.aged('busy', 30)), str(self.aged('idle', 30))
+        self.config.update(archive_idle_days=4, live=[], no_cache=True)
+        self.config['hosts']['test']['archive'] = [str(self.root / 'evidence/*')]
+        self.protection.paths = []
+        state = self.root / '.codex'
+        unreadable = f'IN USE: Codex state unreadable, protecting every candidate: ValueError: no state_*.sqlite in {state}'
+        warning = ('test: Held as a precaution — 2: Codex state unreadable, so active use could not be checked. '
+                   'The report gives the error.')
+        no_inventory = ValueError(reclaim_probe.NEEDS_SUDO)
+        for label, prepare, failure, held, printed in (
+                ('unprotected', lambda: None, None, {}, []),
+                ('precaution', state.mkdir, None, {busy: unreadable, idle: unreadable}, ['test: Held 2 — other 2', warning]),
+                ('no process inventory', lambda: None, no_inventory, {busy: str(no_inventory), idle: str(no_inventory)},
+                 ['test: Held 2 — other 2']),
+                ('busy', lambda: self.codex_state([('a', busy, 0, int(time.time()))]), None,
+                 {busy: f'Codex thread uses {busy}'}, ['test: Held 1 — active or open 1'])):
+            with self.subTest(label):
+                prepare()
+                entries, output = [], io.StringIO()
+                with patch.object(reclaim_probe, 'codex_threads', self.read_codex), \
+                        patch.object(reclaim_probe, 'references', side_effect=failure, return_value=[]), \
+                        patch.object(protect, 'collect', return_value=self.protection), \
+                        patch.object(disk, 'measure', return_value=disk.Usage(100, 20, 20)), contextlib.redirect_stdout(output):
+                    code = cli.run(self.config, [self.host], fleet_reports=entries)
+                rows = {row['path']: row for row in entries[0].actions}
+                self.assertEqual((code, set(rows)), (0, {busy, idle}), entries[0].errors)
+                self.assertEqual({path: row['reason'] for path, row in rows.items() if row['action'] == 'skip'}, held)
+                self.assertEqual({path for path, row in rows.items() if row['action'] == 'would archive and remove'},
+                                 {busy, idle} - set(held))
+                self.assertEqual([line for line in output.getvalue().splitlines() if ': Held ' in line], printed)
+
     def claude_session(self, name, cwds, age):
         session = self.root / '.claude' / 'projects' / name
         session.parent.mkdir(parents=True, exist_ok=True)
@@ -4471,7 +4955,7 @@ class ReclaimTests(unittest.TestCase):
                       '{"message":{"cwd":"' + old + '"},"message":{}}',
                       '{"cwd": "/workspace\\u0000hidden"}',
                       json.dumps(dict(wireIngestContext=dict(toolu_1=dict(cwd=old + '\0')))),
-                      '\0' * 33 + '\n{"cwd":"/elsewhere"}', '{"cwd":"/elsewhere"}' + '\0' * 33)
+                      '\0' * 33 + '{"cwd":"/elsewhere"}', '{"cwd":"/elsewhere"}' + '\0' * 33)
         with patch.object(reclaim_probe, 'claude_threads', self.read_claude):
             for text in unreadable + tuple(text + '\n' for text in unreadable):
                 with self.subTest(text=text):
@@ -4498,6 +4982,25 @@ class ReclaimTests(unittest.TestCase):
                                  ['IN USE: Claude Code state unreadable, protecting every candidate: ValueError: unexpected cwd in '
                                   + str(self.root / '.claude' / 'projects' / '-recent' / 'a.jsonl')])
 
+    def test_claude_session_resumed_after_nul_only_line_keeps_its_workspaces(self):
+        recent = self.root / 'recent'
+        resumed = self.root / 'resumed'
+        self.claude_session('-recent/a.jsonl', [str(recent)], 3600)
+        session_file = self.root / '.claude' / 'projects' / '-recent' / 'a.jsonl'
+        with session_file.open('a') as session:
+            session.write('\0' * 33 + '\n')
+            session.write(json.dumps(dict(cwd=str(resumed))) + '\n')
+        with patch.object(reclaim_probe, 'claude_threads', self.read_claude):
+            found = reclaim_probe.workspaces()
+        self.assertEqual(found['blocked'], [])
+        self.assertEqual(sorted(path for name, path, _ in found['threads'] if name == 'Claude Code'),
+                         sorted([str(recent), str(resumed)]))
+        session_file.write_text('\0' * 33 + '\n{"cwd":"/elsewhere"}\n')
+        with patch.object(reclaim_probe, 'claude_threads', self.read_claude):
+            self.assertEqual(reclaim_probe.workspaces()['blocked'],
+                             ['IN USE: Claude Code state unreadable, protecting every candidate: ValueError: unexpected cwd in '
+                              + str(session_file)])
+
     def test_unexpired_lease_protects_its_folder_parents_and_contents(self):
         parent = self.root / 'claimed'; source = parent / 'evidence'; source.mkdir(parents=True)
         (source / 'data').write_text('x')
@@ -4520,8 +5023,8 @@ class ReclaimTests(unittest.TestCase):
 
     def artifact_marker(self, policy='temporary', expires_in=None, **retention):
         created = time.time() - 86400
-        marker = dict(schema_version=1, retention=dict(owner='coldcontribute', policy=policy, **retention),
-                      provenance=dict(producer='coldcontribute 0dc52a571f09',
+        marker = dict(schema_version=1, retention=dict(owner='samplegenerate', policy=policy, **retention),
+                      provenance=dict(producer='samplegenerate 0123456789ab',
                                       created_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(created))))
         if expires_in is not None:
             marker['retention']['expires'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + expires_in))
@@ -4552,11 +5055,11 @@ class ReclaimTests(unittest.TestCase):
             with self.subTest(source=source.name, marker=str(marker.relative_to(self.root))):
                 marker.parent.mkdir(exist_ok=True)
                 marker.write_text(keep)
-                with self.assertRaisesRegex(ValueError, '^artifact marker says keep \\(owner coldcontribute\\): '
+                with self.assertRaisesRegex(ValueError, '^artifact marker says keep \\(owner samplegenerate\\): '
                                                         + re.escape(str(marker)) + '$'):
                     reclaim_probe.guard(source)
                 marker.write_text(owned)
-                with self.assertRaisesRegex(ValueError, '^artifact marker owned by coldcontribute until .*Z: '
+                with self.assertRaisesRegex(ValueError, '^artifact marker owned by samplegenerate until .*Z: '
                                                         + re.escape(str(marker)) + '$'):
                     reclaim_probe.guard(source)
                 for text in invalid:
@@ -4588,17 +5091,17 @@ class ReclaimTests(unittest.TestCase):
                 width = None if '-ww' in command else 30
                 return subprocess.CompletedProcess(command, 0, '\n'.join(line[:width] for line in listing.split('\n')), '')
             return patch.object(reclaim_probe.subprocess, 'run', run)
-        idle = '    1 /sbin/init\n  %d python3 -m coldcontribute\n 42 python3 %s/run.py\n' % (os.getpid(), receipt)
-        for command in ('/home/user/.local/bin/coldcontribute fix 7', 'ColdContribute --serve',
-                        '/usr/bin/python3 /opt/coldcontribute.py', 'python3 -m coldcontribute.fix',
-                        '/usr/local/bin/python3 /srv/products/release/current/coldcontribute.py'):
+        idle = '    1 /sbin/init\n  %d python3 -m samplegenerate\n 42 python3 %s/run.py\n' % (os.getpid(), receipt)
+        for command in ('/srv/user/.local/bin/samplegenerate fix 7', 'SampleGenerate --serve',
+                        '/usr/bin/python3 /opt/samplegenerate.py', 'python3 -m samplegenerate.fix',
+                        '/usr/local/bin/python3 /srv/products/release/current/samplegenerate.py'):
             with self.subTest(command=command), processes(idle + ' 77 ' + command + '\n'), \
-                    self.assertRaisesRegex(ValueError, '^artifact marker owner coldcontribute is running: '
+                    self.assertRaisesRegex(ValueError, '^artifact marker owner samplegenerate is running: '
                                                        + re.escape(str(marker)) + '$'):
                 reclaim_probe.guard(receipt)
         with processes(None), self.assertRaisesRegex(ValueError, '^artifact marker owner check incomplete, protecting: '):
             reclaim_probe.guard(receipt)
-        with processes(idle + ' 77 coldcontributor\n'):
+        with processes(idle + ' 77 samplegenerator\n'):
             self.assertGreaterEqual(reclaim_probe.guard(receipt)['files'], 1)
 
     def test_owner_check_protects_when_proc_hides_other_users(self):
@@ -4621,9 +5124,9 @@ class ReclaimTests(unittest.TestCase):
         calls = []
         def sudo(command, **kwargs):
             calls.append(command)
-            return subprocess.CompletedProcess(command, 0, ' 7 /usr/bin/python3 /opt/coldcontribute.py\n', '')
+            return subprocess.CompletedProcess(command, 0, ' 7 /usr/bin/python3 /opt/samplegenerate.py\n', '')
         with patch.object(reclaim_probe.sys, 'platform', 'darwin'), patch.object(reclaim_probe, 'sudo_run', sudo):
-            self.assertIn('coldcontribute', reclaim_probe.running_programs())
+            self.assertIn('samplegenerate', reclaim_probe.running_programs())
         self.assertEqual(calls, [['ps', '-A', '-ww', '-o', 'pid=,args=']])
         refused = lambda command, **kwargs: subprocess.CompletedProcess(command, 1, '', 'ps: not permitted')
         with patch.object(reclaim_probe.sys, 'platform', 'darwin'), patch.object(reclaim_probe, 'sudo_run', refused), \
@@ -4638,7 +5141,7 @@ class ReclaimTests(unittest.TestCase):
                                 return_value=subprocess.CompletedProcess([], 0, listing, ''))
         idle = [(0, 'System Idle Process', None, None), (4, 'System', None, None),
                 (9, 'vmmemWSL', None, None), (10, 'csrss.exe', None, None),
-                (11, 'python.exe', 'C:\\py\\python.exe', 'python.exe C:\\tools\\coldcontribute.py')]
+                (11, 'python.exe', 'C:\\py\\python.exe', 'python.exe C:\\tools\\samplegenerate.py')]
         protected = lambda pid: pid == 10
         with patch.object(reclaim_probe.os, 'name', 'nt'), \
                 patch.object(reclaim_probe, 'windows_arguments', lambda line: line.split()), \
@@ -4647,9 +5150,9 @@ class ReclaimTests(unittest.TestCase):
                 patch.object(reclaim_probe, 'wsl', lambda distro, *command, stdin=None: '1 /sbin/init\n'), \
                 patch.object(reclaim_probe, 'exited', lambda pid: pid == 12):
             with inventory(*idle):
-                self.assertIn('coldcontribute', reclaim_probe.running_programs())
+                self.assertIn('samplegenerate', reclaim_probe.running_programs())
             with inventory(*idle, (12, 'python.exe', 'C:\\py\\python.exe', None)):
-                self.assertIn('coldcontribute', reclaim_probe.running_programs())
+                self.assertIn('samplegenerate', reclaim_probe.running_programs())
             for unreadable in ((13, 'python.exe', 'C:\\py\\python.exe', None), (14, 'svc.exe', None, None)):
                 with self.subTest(process=unreadable), inventory(*idle, unreadable), \
                         self.assertRaisesRegex(ValueError, '^artifact marker owner check incomplete, protecting: '
@@ -4665,7 +5168,7 @@ class ReclaimTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, b'U\x00b\x00u\x00n\x00t\x00u\x00\n\x00', b'')
         def wsl(distro, *command, stdin=None):
             self.assertEqual((distro, command), ('Ubuntu', ('ps', '-A', '-ww', '-o', 'pid=,args=')))
-            return '  1 /sbin/init\n 42 /usr/bin/python3 /mnt/c/tools/coldcontribute.py\n'
+            return '  1 /sbin/init\n 42 /usr/bin/python3 /mnt/c/tools/samplegenerate.py\n'
         def failing(distro, *command, stdin=None):
             raise RuntimeError('process-use inventory incomplete: WSL distro Ubuntu: boom')
         windows = Mock(wraps=os)
@@ -4673,17 +5176,17 @@ class ReclaimTests(unittest.TestCase):
         with patch.object(reclaim_probe, 'os', windows), patch.object(reclaim_probe.subprocess, 'run', run), \
                 patch.object(reclaim_probe, 'windows_arguments', lambda line: line.split()):
             with patch.object(reclaim_probe, 'wsl', wsl):
-                self.assertIn('coldcontribute', reclaim_probe.running_programs())
+                self.assertIn('samplegenerate', reclaim_probe.running_programs())
                 listing = json.dumps([dict(ProcessId=11, Name='explorer.exe', ExecutablePath='C:\\explorer.exe',
                                            CommandLine='explorer.exe')])
-                self.assertIn('coldcontribute', reclaim_probe.running_programs())
+                self.assertIn('samplegenerate', reclaim_probe.running_programs())
             with patch.object(reclaim_probe, 'running_distros', Mock(side_effect=RuntimeError('process-use inventory incomplete: vmmemWSL is running but no WSL distro is listed'))), \
                     self.assertRaisesRegex(ValueError, '^artifact marker owner check incomplete, protecting: process-use inventory incomplete'):
                 reclaim_probe.running_programs()
             with patch.object(reclaim_probe, 'wsl', failing), \
                     self.assertRaisesRegex(ValueError, '^artifact marker owner check incomplete, protecting: '):
                 reclaim_probe.running_programs()
-            for broken in ('', '\n', 'garbage coldcontribute\n', '42\n', '1 /sbin/init\n42\n'):
+            for broken in ('', '\n', 'garbage samplegenerate\n', '42\n', '1 /sbin/init\n42\n'):
                 with self.subTest(listing=broken), \
                         patch.object(reclaim_probe, 'wsl', lambda distro, *command, stdin=None: broken), \
                         self.assertRaisesRegex(ValueError, '^artifact marker owner check incomplete, protecting: '):
@@ -4904,6 +5407,29 @@ class ReclaimTests(unittest.TestCase):
         self.assertIn('inspect', err)
         self.assertNotIn('inspect', out)
 
+    def test_denied_github_proof_calls_for_attention_even_below_the_disk_alert(self):
+        def denied(cleaner):
+            cleaner.report.actions.append(dict(tier='worktree', path='/w/task', action='skip', bytes=1,
+                                               reason=report.GITHUB_AUTH_HOLD))
+        with patch.object(reclaim.Reclaimer, 'clones', denied):
+            code, out, stderr = self.run_json()
+        summary = json.loads(out)
+        self.assertEqual((code, summary['status']), (3, 'attention'))
+        self.assertEqual(summary['hosts'][0]['managed_artifacts']['coverage'], 'partial')
+        self.assertIn('gh auth status', stderr)
+        self.assertIn('Git read access', Path(summary['report']).read_text())
+        self.assertNotIn(report.PREVIEWED, Path(summary['report']).read_text())
+
+    def test_partial_managed_coverage_raises_attention_and_cannot_cover_a_later_cleanup(self):
+        def partial(cleaner):
+            cleaner.report.notes.extend(['Unreadable, skipped: /srv/restricted', 'worktree skip sizes: 1 lower bound'])
+        with patch.object(reclaim.Reclaimer, 'clones', partial):
+            code, out, stderr = self.run_json()
+        summary = json.loads(out)
+        self.assertEqual((code, summary['status']), (3, 'attention'))
+        self.assertIn('managed coverage partial', stderr)
+        self.assertNotIn(report.PREVIEWED, Path(summary['report']).read_text())
+
     def test_json_summary_reports_incomplete_run_with_exit_one(self):
         with patch.object(disk, 'measure', side_effect=OSError('offline')):
             stdout = io.StringIO()
@@ -4960,16 +5486,50 @@ class ReclaimTests(unittest.TestCase):
 
     def test_first_apply_records_a_dry_run_before_any_apply(self):
         code, summary, ran = self.reclaim_main('--apply')
-        self.assertEqual((code, summary['mode'], ran), (0, 'dry-run', True))
+        self.assertEqual((code, summary['status'], summary['mode'], ran), (1, 'attention', 'dry-run', True))
+        self.assertEqual(summary['hosts'][0]['attention'], cli.APPLY_PREVIEWED)
         self.assertEqual(report.dry_run_hosts(summary['report'], self.config.get('rules_sha256')), {'test'})
         code, summary, ran = self.reclaim_main('--apply')
         self.assertEqual((code, summary['mode'], ran), (0, 'apply', True))
+
+    def test_unreviewed_apply_keeps_the_real_candidate_and_reports_attention(self):
+        target = self.root / 'scratch' / 'old'
+        target.mkdir(parents=True)
+        (target / 'result.txt').write_text('keep')
+        stamp = time.time() - 31 * 86400
+        for path in (target / 'result.txt', target):
+            os.utime(path, (stamp, stamp))
+        self.config['hosts']['test']['archive'] = [str(target)]
+        Path(self.config['nas_root']).mkdir()
+        lsof = self.root / 'lsof'
+        lsof.write_text('#!/bin/sh\nexit 1\n')
+        lsof.chmod(0o755)
+
+        def invoke(*argv):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH']), \
+                    patch.object(rules, 'load', return_value=self.config), \
+                    patch.object(disk, 'measure', return_value=disk.Usage(100, 20, 20)), \
+                    patch.object(protect, 'collect', return_value=protect.Protection(self.host, str(self.root), set(), [])), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                return cli.main(['reclaim', '--host', 'test', *argv]), stdout.getvalue(), stderr.getvalue()
+
+        code, stdout, stderr = invoke('--apply')
+        self.assertEqual(code, 3, stderr)
+        self.assertIn('would free', stdout)
+        plan, = Path(self.config['report_dir']).glob('*.plan.json')
+        self.assertEqual([item['path'] for item in json.loads(plan.read_text())['items']], [str(target)])
+        self.assertIn('ATTENTION: test: ' + cli.APPLY_PREVIEWED, stderr)
+        self.assertEqual((target / 'result.txt').read_text(), 'keep')
+        self.assertFalse((Path(self.config['report_dir']) / 'reclaim-actions.jsonl').exists())
+        code, stdout, stderr = invoke()
+        self.assertEqual((code, 'apply skipped' in stderr), (0, False), stderr)
 
     def test_apply_dry_runs_when_rules_changed_since_the_last_dry_run(self):
         self.assertEqual(self.reclaim_main()[0], 0)
         self.config['rules_sha256'] = 'f' * 64
         code, summary, ran = self.reclaim_main('--apply')
-        self.assertEqual((code, summary.get('mode'), ran), (0, 'dry-run', True))
+        self.assertEqual((code, summary.get('mode'), ran), (1, 'dry-run', True))
         self.assertEqual(report.dry_run_hosts(summary['report'], 'f' * 64), {'test'})
         code, summary, ran = self.reclaim_main('--apply')
         self.assertEqual((code, summary['mode'], ran), (0, 'apply', True))
@@ -5002,7 +5562,7 @@ class ReclaimTests(unittest.TestCase):
         for path in Path(self.config['report_dir']).glob('*.md'):
             path.write_text(path.read_text().replace('Mode: dry run', 'Mode: apply, limited to live tiers'))
         code, summaries, _, cleaned = self.nightly('other')
-        self.assertEqual((code, cleaned, summaries[0]['mode']), (0, [('test', False), ('other', False)], 'dry-run'))
+        self.assertEqual((code, cleaned, summaries[0]['mode']), (1, [('test', False), ('other', False)], 'dry-run'))
         self.assertEqual(report.dry_run_hosts(summaries[0]['report'], self.config.get('rules_sha256')), {'test', 'other'})
 
     def test_nightly_applies_reachable_reviewed_hosts_and_previews_the_rest(self):
@@ -5019,6 +5579,7 @@ class ReclaimTests(unittest.TestCase):
         self.assertIn('ATTENTION: ' + cli.APPLY_SKIPPED, text)
         self.assertIn('ATTENTION: fresh: ' + cli.APPLY_SKIPPED, stderr)
         self.assertEqual((previewed['mode'], [entry['name'] for entry in previewed['hosts']]), ('dry-run', ['fresh']))
+        self.assertEqual((previewed['status'], previewed['hosts'][0]['attention']), ('ok', ''))
         self.assertEqual(report.dry_run_hosts(previewed['report'], self.config.get('rules_sha256')), {'fresh'})
         code, (applied,), _, cleaned = self.nightly('fresh')
         self.assertEqual((code, applied['mode'], cleaned), (0, 'apply', [('test', True), ('fresh', True)]))
@@ -5032,14 +5593,14 @@ class ReclaimTests(unittest.TestCase):
                 code, refused, ran = self.reclaim_main('--apply', '--i-reviewed', str(report_path))
                 self.assertEqual((code, ran), (1, False))
         code, summary, ran = self.reclaim_main('--apply')
-        self.assertEqual((code, summary['mode'], ran), (0, 'dry-run', True))
+        self.assertEqual((code, summary['mode'], ran), (1, 'dry-run', True))
 
     def test_failed_automatic_dry_run_keeps_apply_locked(self):
         code, summary, ran = self.reclaim_main('--apply', measure=OSError('offline'))
         self.assertEqual((code, summary['mode'], ran), (2, 'dry-run', False))
         self.assertEqual(report.dry_run_hosts(summary['report'], self.config.get('rules_sha256')), set())
         code, summary, ran = self.reclaim_main('--apply')
-        self.assertEqual((code, summary['mode'], ran), (0, 'dry-run', True))
+        self.assertEqual((code, summary['mode'], ran), (1, 'dry-run', True))
 
     def test_automatic_dry_run_announces_disk_pressure_without_recording_holds(self):
         note = self.root / 'attention.md'
@@ -5048,6 +5609,8 @@ class ReclaimTests(unittest.TestCase):
         code, summary, ran = self.reclaim_main('--apply', measure=lambda host: disk.Usage(100, 95, 95))
         self.assertEqual((code, summary['mode'], ran), (1, 'dry-run', True))
         self.assertIn('test: disk 95.00% is at or above alert_pct 80%', note.read_text())
+        self.assertNotIn('apply skipped', note.read_text())
+        self.assertEqual(summary['hosts'][0]['attention'], cli.APPLY_PREVIEWED + '; disk 95.00% is at or above alert_pct 80%')
         self.assertIn(summary['report'], note.read_text())
         self.assertFalse((Path(self.config['report_dir']) / 'held.json').exists())
 

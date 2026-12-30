@@ -5,14 +5,15 @@ from . import fleet, reclaim, report
 from .report_files import host_lines, reclaim_mode, timestamp, written
 
 DEPENDENCIES = {'.venv': ('venv', 'python'), 'venv': ('venv', 'python'), 'node_modules': ('node_modules', 'node')}
-TOOLS = {'.t3': 't3', '.codex': 'codex', '.claude': 'claude'}
+TOOLS = {'.t3': 't3', '.codex': 'codex', '.claude': 'claude', '.cursor': 'cursor',
+         '.opencode': 'opencode', '.windsurf': 'windsurf', '.antigravity': 'antigravity'}
 APPROVAL_SUFFIXES = tuple('; ' + reason for reason in (reclaim.APPROVAL_NEEDED, reclaim.APPROVAL_STALE))
 
 
 def attribution(row):
     parts = re.split(r'[/\\]+', row['path'].rstrip('/\\'))
     names = [part.casefold() for part in parts]
-    dependency = DEPENDENCIES.get(names[-1]) if row['tier'] == 'archive' else None
+    dependency = DEPENDENCIES.get(names[-1]) if row['tier'] in ('archive', 'dehydrate') else None
     category = dependency[0] if dependency else report.category(row) or 'scratch'
     tool = next((TOOLS[name] for name in names if name in TOOLS), dependency[1] if dependency else 'unknown')
     repo = next((parts[index + 1] for index, name in enumerate(names[:-1]) if name in ('projects', 'repos')), 'unknown')
@@ -34,7 +35,7 @@ def attribution(row):
 def candidates(rows):
     pending, removed = [], []
     for index, row in enumerate(rows):
-        if row['tier'] not in ('worktree', 'archive', 'clone'):
+        if row['tier'] not in ('worktree', 'archive', 'clone', 'cold-archive', 'dehydrate'):
             continue
         if report.acted(row):
             removed.append((index, row))

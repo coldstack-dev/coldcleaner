@@ -49,7 +49,7 @@ def save(config, target, payload):
         if destination.exists():
             return
         if rows:
-            known = {(row['at'], report_files.action_line(row)) for row in metrics.read_actions(directory)
+            known = {(row['at'], report_files.action_line(row)) for row in metrics.iter_actions(directory)
                      if row['host'] == rows[0]['host']}
             for row in rows:
                 identity = metrics.timestamp(row['at'], 'local action log'), report_files.action_line(row)

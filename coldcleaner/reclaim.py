@@ -1,4 +1,5 @@
 """Reclaim configured agent data; package caches are out of scope."""
+from collections import Counter
 import contextlib
 import gzip
 import hashlib
@@ -8,22 +9,25 @@ import os
 from pathlib import Path, PurePosixPath
 import random
 import re
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import shutil
+from dataclasses import replace
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import uuid
 
-from . import locking, hosts, protect, reclaim_probe, rules, store, version
+from . import hosts, locking, protect, reclaim_probe, report, rules, scan_cache, store, version
 
 
 SOURCE = Path(locking.__file__).read_text() + '\n' + Path(reclaim_probe.__file__).read_text() + '''
 try:
     request = json.loads(sys.stdin.buffer.readline())
+    _scanner = request.pop('_scanner', None)
     if request.get('windows_local') and request['operation'] in ('activity', 'batch', 'guard', 'manifest', 'remove', 'quarantine-purge'):
         enable_debug_privilege()
     response = main(request)
@@ -31,11 +35,32 @@ try:
         print(json.dumps(response))
 except Exception as error:
     print(str(error), file=sys.stderr)
-    raise SystemExit(3 if isinstance(error, ValueError) else 1)
+    raise SystemExit(RESTORE_EXISTS_CODE if isinstance(error, RestoreDestinationExists)
+                     else 3 if isinstance(error, ValueError) else 1)
 '''
 
 
+@contextlib.contextmanager
+def preview_engine(enabled):
+    scanner = None
+    if enabled:
+        engine = os.environ.get('COLDCLEANER_ENGINE', 'auto')
+        if engine not in ('auto', 'rust', 'python'):
+            raise ValueError('COLDCLEANER_ENGINE must be auto, rust or python')
+        if engine != 'python':
+            binary = shutil.which(os.environ.get('COLDCLEANER_RS', 'coldcleaner-rs'))
+            if binary and os.path.isabs(binary):
+                scanner = (binary, engine == 'rust')
+            elif engine == 'rust':
+                raise ValueError('coldcleaner-rs unavailable, set COLDCLEANER_RS to an absolute executable path')
+    with protect.PREVIEW_SCANNER.set(scanner):
+        yield
+
+
 def probe(host, operation, timeout=900, **request):
+    if (protect.PREVIEW_SCANNER.get() and host.ssh is None and host.kind == 'posix'
+            and operation in ('guard', 'batch', 'inventory', 'sizes', 'unlisted', 'repositories')):
+        request['_scanner'] = protect.PREVIEW_SCANNER.get()
     if host.kind == 'powershell' and host.ssh is None and os.name == 'nt':
         request['windows_local'] = True
     try:
@@ -46,7 +71,9 @@ def probe(host, operation, timeout=900, **request):
         raise (ValueError if exc.returncode == 3 else RuntimeError)(reason) from None
 
 
-BATCH = 50
+BATCH = 500
+PROTECTION_BATCH = 50
+GIT_BATCH = 50
 PR_BATCH = 8
 PR_RETRY_DELAYS = (0.5, 1)
 PR_FIELDS = 'nodes{state headRefOid url headRepository{nameWithOwner}} pageInfo{hasNextPage endCursor}'
@@ -59,14 +86,16 @@ APPROVALS = 'approvals.json'
 APPROVAL_NEEDED = 'APPROVAL NEEDED: approve it from a reclaim dry-run plan with coldcleaner approve'
 APPROVAL_STALE = reclaim_probe.APPROVAL_STALE
 APPROVAL_WINDOWS = 'APPROVAL UNAVAILABLE: Windows reports no file change time, so an approved item cannot be proven unchanged'
+LOCAL_ARCHIVE_ONLY = 'local_archive_mount only supports data on the controller; the remote host cannot recheck the drive'
 ITEM_ID = re.compile(r'[0-9a-f]{16}')
 PLAN_KEYS = {'id', 'host', 'tier', 'path', 'bytes', 'approval', 'rule', 'reason'}
-SIZE_SECONDS = 30
-UNLISTED_SECONDS = 600
+SIZE_SECONDS = 120
+SIZE_BATCH = BATCH
+UNLISTED_SECONDS = 30
 UNLISTED_STATE = '~/.cache/coldcleaner/unlisted.json'
 UNLISTED_ROWS = 20
 HINTS = (
-    ('agent transcripts', re.compile(r'^\.?(claude|codex|t3|cursor|gemini|aider|opencode)$|transcript|session')),
+    ('agent transcripts', re.compile(r'^\.?(claude|codex|t3|cursor|gemini|aider|opencode|windsurf|antigravity)$|transcript|session')),
     ('benchmark output', re.compile(r'bench|perf|profil|results?$|runs$|outputs?$')),
     ('looks like scratch', re.compile(r'scratch|^\.?te?mp\b|tmp$|spike|playground|sandbox|^\.?trash')),
 )
@@ -74,6 +103,12 @@ HINTS = (
 
 class DeadlineReached(Exception):
     pass
+
+
+class LimitReached(ValueError):
+    def __init__(self, size):
+        super().__init__(LIMIT_REACHED)
+        self.size = size
 
 
 def describe(exc):
@@ -88,8 +123,11 @@ def hint(path):
     return next((label for label, pattern in HINTS if pattern.search(name)), '')
 
 
+GITHUB_SCP = re.compile(r'git@github\.com:(\S+)')
+
+
 def github_url(url):
-    if re.fullmatch(r'git@github\.com:[^\s]+', url):
+    if GITHUB_SCP.fullmatch(url):
         return True
     try:
         parsed = urlsplit(url)
@@ -101,11 +139,26 @@ def github_url(url):
 def repository(url):
     if not github_url(url):
         raise ValueError('origin must be GitHub')
-    value = url.split(':', 1)[1] if url.startswith('git@github.com:') else urlsplit(url).path.lstrip('/')
+    scp = GITHUB_SCP.fullmatch(url)
+    value = scp[1] if scp else urlsplit(url).path.lstrip('/')
     value = value.removesuffix('.git')
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', value):
         raise ValueError('invalid GitHub repository')
     return value
+
+
+def push_repository(url):
+    if GITHUB_SCP.fullmatch(url):
+        return repository(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise ValueError('selected push remote must use GitHub over HTTPS or SSH') from None
+    authority = parsed.netloc.rsplit('@', 1)[-1].lower()
+    port = {'https': '443', 'ssh': '22'}.get(parsed.scheme)
+    if not port or authority not in ('github.com', f'github.com:{port}'):
+        raise ValueError('selected push remote must use GitHub over HTTPS or SSH')
+    return repository(url)
 
 
 def display_remote(url):
@@ -134,6 +187,16 @@ class GitHubUnavailable(RuntimeError):
     pass
 
 
+def access_denied(stderr):
+    if isinstance(stderr, str):
+        stderr = stderr.encode()
+    message = (stderr or b'').lower()
+    return any(marker in message for marker in (
+        b'authentication failed', b'could not read username', b'terminal prompts disabled',
+        b'permission denied (publickey', b'gh auth login', b'not logged into', b'http 401',
+        b'requested url returned error: 401', b'requested url returned error: 403'))
+
+
 def github_pr_query(args, repo=None):
     for delay in (*PR_RETRY_DELAYS, None):
         try:
@@ -148,6 +211,8 @@ def github_pr_query(args, repo=None):
         except subprocess.CalledProcessError as exc:
             if exc.returncode == 127:
                 raise GitHubUnavailable('gh not found') from None
+            if exc.returncode == 4 or access_denied(exc.stderr):
+                raise ValueError(report.GITHUB_AUTH_HOLD) from None
             if repo and missing_repository(exc.stdout):
                 raise ValueError('UNIQUE: GitHub repository not found: ' + repo) from None
             if delay is None:
@@ -284,8 +349,9 @@ ABANDONED_HOLDS = ('IN USE: uncommitted work or stashes', 'UNIQUE: unpushed comm
                    'IN USE: work is neither merged nor closed at this head')
 
 
-def abandoned_work(state, prs, agent=False):
-    return (completion(state, prs) in ABANDONED_HOLDS and (agent or not state['shared_stash']) and not state['index_only']
+def abandoned_work(state, prs, agent=False, cold=False):
+    supported = state.get('index_digest') and state['head'] if cold else not state['index_only']
+    return (completion(state, prs) in ABANDONED_HOLDS and (agent or not state['shared_stash']) and supported
             and not any(row['state'] == 'OPEN' for row in prs))
 
 
@@ -298,19 +364,29 @@ def git_state(host, path):
     return state if state['worktree'] else None
 
 
-def check_bundle(destination, head, reflog=()):
+def check_bundle(destination, head, reflog=(), index_digest=None, index_tree=None):
+    expected = [head + ' HEAD', *(c + ' ' + reclaim_probe.reflog_ref(c) for c in reflog)]
     with tempfile.TemporaryDirectory(prefix='coldcleaner-verify-') as verifier:
         subprocess.run(['git', 'init', '--bare', '--object-format=' + reclaim_probe.object_format(head), verifier], check=True, capture_output=True)
         subprocess.run(['git', '-C', verifier, 'bundle', 'verify', str(destination)], check=True, capture_output=True)
+        if index_digest:
+            if not index_tree or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', index_tree):
+                raise ValueError('missing Git recovery index tree')
+            expected.append(index_tree + ' ' + reclaim_probe.INDEX_REF)
+            reclaim_probe.git(verifier, 'bundle', 'unbundle', str(destination))
+            reclaim_probe.git(verifier, 'read-tree', index_tree)
+            reclaim_probe.check_index(verifier, index_digest)
+            reclaim_probe.git(verifier, 'fsck', '--strict', '--no-dangling', head, index_tree, *reflog)
     heads = subprocess.run(['git', 'bundle', 'list-heads', str(destination)], check=True, capture_output=True, text=True).stdout.strip()
-    if heads.splitlines() != [head + ' HEAD', *(c + ' ' + reclaim_probe.reflog_ref(c) for c in reflog)]:
+    if sorted(heads.splitlines()) != sorted(expected):
         raise ValueError('Git recovery bundle head differs')
 
 
 def preserve_git(host, path, directory, state):
     destination = directory / 'head.bundle'
     with tempfile.TemporaryFile() as errors:
-        process = hosts.python_stream(host, SOURCE, dict(operation='bundle', path=path, reflog=state['reflog']), stderr=errors)
+        process = hosts.python_stream(host, SOURCE, dict(operation='bundle', path=path, reflog=state['reflog'],
+                                                        index_digest=state.get('index_digest')), stderr=errors)
         try:
             try:
                 metadata = json.loads(process.stdout.readline())
@@ -335,7 +411,9 @@ def preserve_git(host, path, directory, state):
     with destination.open('rb') as stream:
         if reclaim_probe.sha256_hex(stream) != metadata['sha256']:
             raise RuntimeError('NAS Git recovery bundle SHA-256 mismatch')
-    check_bundle(destination, state['head'], state['reflog'])
+    check_bundle(destination, state['head'], state['reflog'], state.get('index_digest'), metadata.get('index_tree'))
+    if state.get('index_digest'):
+        metadata['index_digest'] = state['index_digest']
     return dict(head=state['head'], branch=state['branch'], remote=display_remote(state['remote']),
                 reflog=state['reflog'], **metadata)
 
@@ -370,7 +448,7 @@ def archive_stream(archive_path):
 def read_archive(archive_path):
     found = {}
     try:
-        with archive_stream(archive_path) as stream, tarfile.open(fileobj=stream, mode='r|') as archive:
+        with archive_stream(archive_path) as stream, tarfile.open(fileobj=stream, mode='r|', stream=True) as archive:
             for member in archive:
                 if member.issym() and member.name not in found:
                     found[member.name] = dict(link=member.linkname)
@@ -411,10 +489,19 @@ def retire_attempts(root, records):
 
 
 def git_identity(git):
-    return git and (git['head'], git['branch'], display_remote(git['remote']), tuple(git.get('reflog') or ()))
+    return git and (git['head'], git['branch'], display_remote(git['remote']), tuple(git.get('reflog') or ()),
+                    git.get('index_digest'))
 
 
-def stored_copy(host, path, root, records, initial, git, *, verify_copy=True):
+def _load_archive_receipt(receipt):
+    saved = json.loads(receipt.read_text(encoding='utf-8'))
+    if not isinstance(saved, dict) or 'manifest' not in saved:
+        raise ValueError('archive receipt missing manifest')
+    return saved
+
+
+def stored_copy(host, path, root, records, initial, git, *, verify_copy=True, cache=None):
+    active_cache = None if verify_copy else (cache if cache is not None else scan_cache.current())
     for record in reversed(records):
         if record.status != 'stored' or record.host != host.name or record.source_path != path:
             continue
@@ -423,7 +510,8 @@ def stored_copy(host, path, root, records, initial, git, *, verify_copy=True):
         if not receipt.is_file() or not final.is_file() or final.stat().st_size != record.archive_bytes:
             continue
         try:
-            saved = json.loads(receipt.read_text())
+            saved = (active_cache.read_receipt(root, receipt, _load_archive_receipt)
+                     if active_cache is not None else _load_archive_receipt(receipt))
             same = (saved.get('host'), saved.get('source'), saved.get('distro'), saved['manifest'], saved.get('security'),
                     git_identity(saved.get('git'))) == \
                 (host.name, path, host.distro, initial['manifest'], initial['security'], git_identity(git))
@@ -436,7 +524,9 @@ def stored_copy(host, path, root, records, initial, git, *, verify_copy=True):
             with bundle.open('rb') as stream:
                 if reclaim_probe.sha256_hex(stream) != saved['git'].get('sha256'):
                     raise RuntimeError('Git recovery bundle SHA-256 mismatch')
-            check_bundle(bundle, git['head'], git['reflog'])
+            check_bundle(bundle, git['head'], git['reflog'], git.get('index_digest'), saved['git'].get('index_tree'))
+        if (initial.get('cold') or initial.get('rebuild')) and not saved.get('archive_sha256'):
+            continue
         found = read_archive(final) if verify_copy else initial['manifest']
         if found != initial['manifest']:
             raise RuntimeError('NAS contents differ from source SHA-256 manifest')
@@ -445,6 +535,8 @@ def stored_copy(host, path, root, records, initial, git, *, verify_copy=True):
         if not listing.is_file() or listing.read_text() != names:
             listing.write_text(names)
             listing.chmod(0o600)
+        if initial.get('cold') or initial.get('rebuild'):
+            return replace(record, receipt_sha256=hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest())
         return record
     return None
 
@@ -480,17 +572,26 @@ def copy(host, path, root, records, initial, git, *, verify_copy=True):
     partial = final.with_suffix('.partial')
     receipt = final.with_suffix('.sha256.json')
     manifest_path = store._manifest_path(final)
-    store._pipe(lambda errors: hosts.python_stream(host, SOURCE, dict(operation='tar', path=path, **(dict(members=list(initial['manifest'])) if initial.get('agent') else {})), stderr=errors),
+    members = dict(members=list(initial['manifest'])) if initial.get('agent') or initial.get('rebuild') else {}
+    store._pipe(lambda errors: hosts.python_stream(host, SOURCE, dict(operation='tar', path=path, **members), stderr=errors),
                 lambda source, errors: subprocess.Popen(compressor(partial), stdin=source, stderr=errors))
+    verified = initial.get('cold') or initial.get('rebuild')
+    identity = reclaim_probe.archive_identity(partial.lstat()) if verified else None
     found = read_archive(partial) if verify_copy else initial['manifest']
     if found != initial['manifest']:
         raise RuntimeError('NAS contents differ from source SHA-256 manifest')
+    extra = {}
     with partial.open('r+b') as stream:
         os.fsync(stream.fileno())
+        if verified:
+            extra['archive_sha256'] = reclaim_probe.sha256_hex(stream)
+            if identity != reclaim_probe.archive_identity(os.fstat(stream.fileno())) or identity != reclaim_probe.archive_identity(partial.lstat()):
+                raise ValueError('archive changed during verification')
     store._publish(partial, final)
     final.chmod(0o600)
-    receipt.write_text(json.dumps(dict(host=host.name, distro=host.distro, source=path,
-                                      manifest=found, security=initial['security'], git=git_recovery), sort_keys=True))
+    encoded = json.dumps(dict(host=host.name, distro=host.distro, source=path,
+                              manifest=found, security=initial['security'], git=git_recovery, **extra), sort_keys=True).encode()
+    receipt.write_bytes(encoded)
     manifest_path.write_text(''.join(name + '\n' for name in found))
     for path_to_sync in (receipt, manifest_path):
         path_to_sync.chmod(0o600)
@@ -499,27 +600,38 @@ def copy(host, path, root, records, initial, git, *, verify_copy=True):
     store._sync_directory(directory)
     record = store.Record(ident, datetime.now(timezone.utc).isoformat(), host.name, path,
                           str(final), initial['bytes'], final.stat().st_size,
-                          len(found), 'stored')
+                          len(found), 'stored', receipt_sha256=hashlib.sha256(encoded).hexdigest() if verified else None)
     store._write_index(root, [*records, record])
     (directory / ATTEMPT).unlink()
     pending.unlink()
     return record
 
 
-def preserve(host, path, root, before_remove, reflog=(), deadline=None, *, verify_copy=True, agent=False):
+def preserve(host, path, root, before_remove, reflog=(), deadline=None, *, verify_copy=True, agent=False, cache=None,
+             index_digest=None, rebuild=False):
     options = dict(agent=True) if agent else {}
+    if index_digest or rebuild:
+        if not verify_copy or host.ssh is not None or host.kind != 'posix':
+            raise ValueError('agent archives require local POSIX verification')
+        options.update(cold=bool(index_digest), rebuild=rebuild)
     initial = probe(host, 'manifest', path=path, **options)
     initial.update(options)
     root = Path(root)
     with store._index_lock(root, deadline):
-        records = store._read_index(root)
+        records = store._read_index(root, use_cache=False)
         retire_attempts(root, records)
         git = git_state(host, path)
+        if index_digest and (not agent or not git or git.get('index_digest') != index_digest):
+            raise ValueError('Git index changed before archive')
         if reflog and not git:
             raise ValueError('reflog history needs a Git worktree to bundle')
         if git:
             git['reflog'] = list(reflog)
-        record = stored_copy(host, path, root, records, initial, git, verify_copy=verify_copy) or copy(host, path, root, records, initial, git, verify_copy=verify_copy)
+            if not index_digest:
+                git.pop('index_digest', None)
+        record = (stored_copy(host, path, root, records, initial, git, verify_copy=verify_copy,
+                              cache=None if verify_copy else cache)
+                  or copy(host, path, root, records, initial, git, verify_copy=verify_copy))
     before_remove()
     final = store._archive_path(root, record)
     if not final.is_file() or final.stat().st_size != record.archive_bytes:
@@ -533,7 +645,7 @@ def preserve(host, path, root, before_remove, reflog=(), deadline=None, *, verif
 def send_restore(host, request, path, compressed, workdir):
     python = 'python3'
     options = {}
-    source = 'import os,sys;from pathlib import Path;sys.stdout.buffer.write(Path(sys.argv[1]).read_bytes());sys.stdout.buffer.flush();args=["zstd","-dc","--",sys.argv[2]] if sys.argv[3]=="True" else ["cat","--",sys.argv[2]];os.execvp(args[0],args)'
+    source = 'import os,signal,sys;from pathlib import Path;signal.signal(signal.SIGPIPE,signal.SIG_DFL);sys.stdout.buffer.write(Path(sys.argv[1]).read_bytes());sys.stdout.buffer.flush();args=["zstd","-dc","--",sys.argv[2]] if sys.argv[3]=="True" else ["cat","--",sys.argv[2]];os.execvp(args[0],args)'
     if os.name == 'nt':
         python = sys.executable
         options['delete_on_close'] = False
@@ -557,16 +669,43 @@ with open_archive(sys.argv[2], 'rb') as archive:
                     lambda source, errors: hosts.python_sink(host, stdin=source, stderr=errors))
 
 
-def restore_archive(host, record, archive_path, *, to=None, member=None):
+def restore_receipt(record, archive_path):
     saved = json.loads(archive_path.with_suffix('.sha256.json').read_text())
-    if saved['host'] != host.name or saved['source'] != record.source_path:
+    if saved['host'] != record.host or saved['source'] != record.source_path:
+        raise ValueError('archive receipt identity mismatch')
+    recovery = saved.get('git')
+    if 'archive_sha256' in saved:
+        reclaim_probe.verify_payload(archive_path, saved)
+        if recovery or (archive_path.parent / 'head.bundle').exists():
+            if not recovery or not recovery.get('index_digest') or not recovery.get('index_tree'):
+                raise ValueError('missing Git recovery index metadata')
+    elif recovery and recovery.get('index_digest'):
+        raise ValueError('missing verified archive digest')
+    return saved
+
+
+def restore_archive(host, record, archive_path, *, to=None, member=None):
+    saved = restore_receipt(record, archive_path)
+    if saved['host'] != host.name:
         raise ValueError('archive receipt identity mismatch')
     if saved.get('distro'):
         host = hosts.Host(host.name, 'wsl-maintenance', host.ssh, saved['distro'])
     request = dict(operation='restore', path=to if to is not None else record.source_path,
                    manifest=saved['manifest'], security=saved.get('security', {}), member=member)
+    if 'archive_sha256' in saved:
+        request['exclusive'] = True
     def transfer(request, path, compressed):
-        send_restore(host, request, path, compressed, archive_path.parent)
+        try:
+            send_restore(host, request, path, compressed, archive_path.parent)
+        except store.StreamError as error:
+            if error.consumer != reclaim_probe.RESTORE_EXISTS_CODE:
+                raise
+            message = reclaim_probe.RESTORE_EXISTS
+            if error.producer not in ((0,) if os.name == 'nt' else (0, -signal.SIGPIPE)):
+                detail = error.stderr.replace(message, '').strip() or 'no error output'
+                message += (f'\nThe archive reader also failed (exit {error.producer}). '
+                            f'This may be a separate problem with the archive: {detail}')
+            raise RuntimeError(message) from None
     recovery = saved.get('git') if member is None else None
     if recovery and not (archive_path.parent / 'head.bundle').is_file():
         raise ValueError('Git recovery bundle is missing')
@@ -578,7 +717,7 @@ def restore_archive(host, record, archive_path, *, to=None, member=None):
         try:
             transfer(request, archive_path, True)
             transfer(dict(operation='restore-git', path=request['path'], **recovery), archive_path.parent / 'head.bundle', False)
-            probe(host, 'restore-publish', path=request['path'], to=destination)
+            probe(host, 'restore-publish', path=request['path'], to=destination, exclusive=request.get('exclusive', False))
         finally:
             probe(host, 'restore-cleanup', path=staging)
     else:
@@ -589,7 +728,7 @@ DRILL_LOG = 'restore-drill.jsonl'
 
 
 def extracted_bytes(archive_path):
-    with archive_stream(archive_path) as stream, tarfile.open(fileobj=stream, mode='r|') as archive:
+    with archive_stream(archive_path) as stream, tarfile.open(fileobj=stream, mode='r|', stream=True) as archive:
         return sum(member.size for member in archive)
 
 
@@ -640,9 +779,7 @@ def restored_digests(target, root):
 
 
 def check_restore(record, archive_path, scratch):
-    saved = json.loads(archive_path.with_suffix('.sha256.json').read_text())
-    if saved['host'] != record.host or saved['source'] != record.source_path:
-        raise ValueError('archive receipt identity mismatch')
+    saved = restore_receipt(record, archive_path)
     expected = saved['manifest']
     listing = store._manifest_path(archive_path).read_text(encoding='utf-8').splitlines()
     root = PurePosixPath(next(iter(expected))).parts[0]
@@ -658,6 +795,9 @@ def check_restore(record, archive_path, scratch):
             raise ValueError('restored paths differ from .files.txt')
         if found != expected:
             raise ValueError('restored SHA-256s differ from the archive receipt')
+        if saved.get('git'):
+            send_restore(local, dict(operation='restore-git', path=str(target), **saved['git']),
+                         archive_path.parent / 'head.bundle', False, work)
     finally:
         unlock_tree(work)
         shutil.rmtree(work)
@@ -770,13 +910,36 @@ def rotate_actions(live, now):
 
 
 def append_action(directory, row, limit_mb, now):
-    line = json.dumps(row) + '\n'
+    append_actions(directory, [(row, now)], limit_mb)
+
+
+def append_actions(directory, rows, limit_mb):
     live = directory / 'reclaim-actions.jsonl'
-    if live.exists() and live.stat().st_size + len(line) > limit_mb * 1024 * 1024:
-        rotate_actions(live, now)
-    with live.open('a', newline='\n') as stream:
-        stream.write(line)
-        stream.flush(); os.fsync(stream.fileno())
+    size = live.stat().st_size if live.exists() else 0
+    stream = None
+    try:
+        for row, now in rows:
+            line = json.dumps(row) + '\n'
+            if size and size + len(line) > limit_mb * 1024 * 1024:
+                if stream:
+                    stream.close()
+                    stream = None
+                rotate_actions(live, now)
+                size = 0
+            if stream is None:
+                stream = live.open('a', newline='\n')
+            stream.write(line)
+            size += len(line)
+        if stream:
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        if stream:
+            stream.close()
+
+
+def linked_outside(info):
+    return {'linked_outside': info['linked_outside']} if info['linked_outside']['files'] else {}
 
 
 def item_id(host, tier, path, info, head=None):
@@ -812,15 +975,31 @@ def write_plan(path, reports, rules_sha256):
     return path
 
 
-def approve(directory, plan, ids):
+def valid_plan_items(items):
+    return isinstance(items, list) and all(
+        isinstance(item, dict) and set(item) == PLAN_KEYS and isinstance(item['id'], str) and ITEM_ID.fullmatch(item['id'])
+        and item['tier'] in rules.ALL_TIERS and type(item['bytes']) is int and type(item['approval']) is bool
+        and all(isinstance(item[key], str) for key in ('host', 'path', 'rule', 'reason')) for item in items)
+
+
+def read_plan(plan, rules_sha256=None):
+    data = json.loads(Path(plan).read_text())
+    items = data.get('items') if isinstance(data, dict) else None
+    if not valid_plan_items(items):
+        raise ValueError(f'{plan} is not a reclaim dry-run plan')
+    if rules_sha256 is not None and data.get('rules_sha256') != rules_sha256:
+        raise ValueError('reclaim plan does not match the current rules')
+    if len({item['id'] for item in items}) != len(items):
+        raise ValueError('reclaim plan contains duplicate IDs')
+    return items
+
+
+def approve(directory, plan, ids, *, expected=None, rules_sha256=None):
     with approvals(directory) as found:
-        items = json.loads(Path(plan).read_text()).get('items')
-        if not isinstance(items, list) or not all(
-                isinstance(item, dict) and set(item) == PLAN_KEYS and isinstance(item['id'], str) and ITEM_ID.fullmatch(item['id'])
-                and item['tier'] in rules.APPROVAL_TIERS and type(item['bytes']) is int and type(item['approval']) is bool
-                and all(isinstance(item[key], str) for key in ('host', 'path', 'rule', 'reason')) for item in items):
-            raise ValueError(f'{plan} is not a reclaim dry-run plan')
+        items = read_plan(plan, rules_sha256)
         items = {item['id']: item for item in items}
+        if expected is not None and items.get(expected['id']) != expected:
+            raise ValueError('reclaim plan item changed during review')
         if 'all' in ids and len(ids) > 1:
             raise ValueError('approve takes item IDs or all, not both')
         chosen = list(items) if ids == ['all'] else list(dict.fromkeys(ids))
@@ -844,10 +1023,14 @@ class Reclaimer:
         self.host, self.config, self.apply = host, config, apply
         self.protection, self.report = protection, report
         self.rules = config['hosts'].get(host.name, {})
+        if self.rules.get('report_only'):
+            self.rules = dict(self.rules, protected=rules.protected_paths(self.rules))
         if isinstance(self.protection, protect.Protection):
             self.protection.broad_paths.update(self.rules.get('shared_roots', []))
         self.listings = {}; self.prs = {}; self.merges = {}
         self.checked = {}; self.activity = None; self.prefetched = {}; self.unsized = []
+        self.measured = {}
+        self.linked_repos = set()
         self.code = version.revision()
         self.removed = 0; self.removed_bytes = 0; self.limit_reached = False
         self.discovered = []; self.discovery = None
@@ -869,12 +1052,40 @@ class Reclaimer:
                 self.local_proof_note('GitHub CLI gh not found')
         return None
 
+    def inventory(self):
+        left = UNLISTED_SECONDS + 60 if self.deadline is None else max(1, self.deadline - time.monotonic())
+        found = probe(self.host, 'inventory', patterns=self.rules['report_only'],
+                      seconds=max(0, min(UNLISTED_SECONDS, left - 60)), timeout=min(UNLISTED_SECONDS + 60, left))
+        for row in found['rows']:
+            self.log('inventory', row['path'], 'report only', row['bytes'], 'Owner-managed state. Review with its owner.',
+                     record=False, rule=self.rule('report_only', row['pattern']), idle_days=None, complete=row['complete'])
+        if not found['complete']:
+            self.report.errors.append('Report-only inventory incomplete. Check links, permissions and time limits. Sizes are lower bounds.')
+
+    def preview_policy(self):
+        rows = [row for row in self.report.actions if report.would_free(row) and row['tier'] != 'rebuild']
+        if not rows:
+            return
+        left = 60 if self.deadline is None else max(1, self.deadline - time.monotonic())
+        try:
+            checked = probe(self.host, 'preview-policy', paths=[(row['path'], row['tier'] != 'archive') for row in rows],
+                            timeout=min(60, left))
+            if not isinstance(checked, list) or len(checked) != len(rows) or any(type(flag) is not bool for flag in checked):
+                raise ValueError('incomplete local policy response')
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            for row in rows:
+                row['local_policy'] = 'unknown'
+            return
+        for row, match in zip(rows, checked):
+            row['local_policy'] = 'matched' if match else 'outside'
+
     def unlisted(self):
         try:
             left = UNLISTED_SECONDS + 60 if self.deadline is None else max(1, self.deadline - time.monotonic())
             seconds = max(0, min(UNLISTED_SECONDS, left - 60))
             found = probe(self.host, 'unlisted', roots=[*self.rules.get('roots', []), '~'],
-                          covered=rules.archive_patterns(self.rules), state=UNLISTED_STATE, save=self.apply,
+                          covered=rules.archive_patterns(self.rules) + self.rules.get('report_only', []),
+                          state=UNLISTED_STATE, save=self.apply,
                           skip=self.discovered, seconds=seconds, timeout=min(seconds + 60, left))
         except Exception as exc:
             self.report.notes.append(f'Large unlisted folder scan unavailable: {exc}')
@@ -896,15 +1107,18 @@ class Reclaimer:
     def budget(self, size, reserve=True, *, skip_oversized=False):
         if self.limit_reached or self.removed + 1 > self.limit('max_items_per_run'):
             self.limit_reached = True
-            raise ValueError(LIMIT_REACHED)
+            raise LimitReached(size)
         if self.removed_bytes + size > self.limit('max_gib_per_run') * 1024**3:
             self.limit_reached = not skip_oversized
-            raise ValueError(LIMIT_REACHED)
+            raise LimitReached(size)
         if reserve:
             self.removed += 1
             self.removed_bytes += size
 
-    def copy_source(self, path, recheck, reflog=(), agent=False):
+    def copy_source(self, path, recheck, reflog=(), agent=False, *, index_digest=None, rebuild=False):
+        if (index_digest or rebuild) and (self.config.get('archive_before_delete') == 'off'
+                                         or self.config.get('backup_copy_check') == 'off'):
+            raise ValueError('agent cleanup requires a verified archive')
         if self.config.get('archive_before_delete', 'on') == 'off':
             if reflog:
                 raise ValueError('unpublished reflog history requires archive_before_delete')
@@ -915,6 +1129,8 @@ class Reclaimer:
         options = {} if self.config.get('backup_copy_check', 'on') != 'off' else dict(verify_copy=False)
         if agent:
             options['agent'] = True
+        if index_digest or rebuild:
+            options.update(index_digest=index_digest, rebuild=rebuild)
         saved, manifest, security = preserve(self.host, path, self.config['nas_root'],
                                              lambda: (recheck(), self.archive_target(path, drive)),
                                              reflog, self.deadline, **options)
@@ -927,7 +1143,7 @@ class Reclaimer:
 
     def archive_target(self, path, expected=None):
         if self.config.get('local_archive_mount') and self.host.ssh is not None:
-            raise RuntimeError('local_archive_mount only supports data on the controller; the remote host cannot recheck the drive')
+            raise RuntimeError(LOCAL_ARCHIVE_ONLY)
         drive = check_nas(self.config['nas_root'], self.config.get('local_archive_mount'), path if self.host.ssh is None else None)
         if expected is not None and drive != expected:
             raise RuntimeError('archive drive changed while the copy was being made')
@@ -935,7 +1151,8 @@ class Reclaimer:
 
     def keep(self, record):
         if record and self.host.ssh is None:
-            return dict(file=record.archive_path, bytes=record.archive_bytes, mount=self.config.get('local_archive_mount'))
+            return dict(file=record.archive_path, bytes=record.archive_bytes, mount=self.config.get('local_archive_mount'),
+                        receipt_sha256=record.receipt_sha256)
 
     def archive_present(self, path, drive, record):
         self.archive_target(path, drive)
@@ -948,14 +1165,15 @@ class Reclaimer:
         return self.waiting_days(path, retention(path, max(self.config['archive_idle_days'] if value is None else value for value in days)))
 
     def gated(self, tier, patterns=()):
-        return tier in ('clone', 'rebuild') or tier in self.config.get('approval', []) or any(
+        return self.config.get('approved_only', False) or tier in ('clone', 'rebuild', *rules.AGENT_TIERS) or tier in self.config.get('approval', []) or any(
             rules.archive_entry(self.rules, pattern)['approval'] for pattern in patterns)
 
     def check_approval(self, ident, tier, path):
         if self.host.kind == 'powershell' and self.host.ssh is not None:
             raise ValueError(APPROVAL_WINDOWS)
         with approvals(self.config['report_dir']) as found:
-            if ident in found:
+            row = found.get(ident, {})
+            if (row.get('host'), row.get('tier'), row.get('path')) == (self.host.name, tier, path):
                 return
             stale = any((row.get('host'), row.get('tier'), row.get('path')) == (self.host.name, tier, path) for row in found.values())
         raise ValueError(APPROVAL_STALE if stale else APPROVAL_NEEDED)
@@ -978,32 +1196,61 @@ class Reclaimer:
         return row
 
     def skip(self, tier, path, size, reason, *, rule, idle_days, **extra):
-        row = self.log(tier, path, 'skip', size, reason, record=bool(size), rule=rule, idle_days=idle_days, **extra)
+        if isinstance(reason, LimitReached):
+            size = reason.size
+        if size:
+            extra['allocated_bytes'] = size
+        row = self.log(tier, path, 'skip', size, str(reason), record=bool(size), rule=rule, idle_days=idle_days, **extra)
         if not size:
             self.unsized.append(row)
 
     def record(self, row):
-        if self.apply:
-            directory = Path(self.config['report_dir'])
-            directory.mkdir(parents=True, exist_ok=True)
-            now = datetime.now(timezone.utc)
-            entry = dict(host=self.host.name, at=now.isoformat(), **row)
-            with (directory / 'reclaim-actions.lock').open('a') as lock:
-                locking.lock(lock)
-                append_action(directory, entry, self.config.get('actions_log_mb', 10), now)
+        self.record_many([row])
+
+    def record_many(self, rows):
+        if not self.apply or not rows:
+            return
+        directory = Path(self.config['report_dir'])
+        directory.mkdir(parents=True, exist_ok=True)
+        def entries():
+            for row in rows:
+                now = datetime.now(timezone.utc)
+                yield dict(host=self.host.name, at=now.isoformat(), **row), now
+        with (directory / 'reclaim-actions.lock').open('a') as lock:
+            locking.lock(lock)
+            append_actions(directory, entries(), self.config.get('actions_log_mb', 10))
 
     def size_skips(self):
         rows, self.unsized = self.unsized, []
+        pending = []
+        for row in rows:
+            if row['path'] in self.measured:
+                row['bytes'] = self.measured[row['path']]
+            else:
+                pending.append(row)
+        self.measured.clear()
+        if not pending:
+            self.record_many(rows)
+            return
+        all_rows, rows = rows, pending
         deadline = time.monotonic() + SIZE_SECONDS
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         partial = 0
         try:
-            for start in range(0, len(rows), BATCH):
-                chunk = rows[start:start + BATCH]
+            for start in range(0, len(rows), SIZE_BATCH):
+                chunk = rows[start:start + SIZE_BATCH]
                 left = deadline - time.monotonic()
                 if left <= 0:
                     partial += len(rows) - start
                     break
-                for row, found in zip(chunk, probe(self.host, 'sizes', paths=[row['path'] for row in chunk], seconds=left)):
+                remaining_chunks = -(-(len(rows) - start) // SIZE_BATCH)
+                chunk_seconds = left / remaining_chunks if remaining_chunks > 1 else left
+                found_rows = probe(self.host, 'sizes', paths=[row['path'] for row in chunk],
+                                   seconds=chunk_seconds, parallel=True, timeout=chunk_seconds + 30)
+                if len(found_rows) != len(chunk):
+                    raise RuntimeError('incomplete size probe response')
+                for row, found in zip(chunk, found_rows):
                     row['bytes'] = found['bytes']
                     partial += not found['complete']
             if partial:
@@ -1011,8 +1258,7 @@ class Reclaimer:
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             self.report.notes.append(f'{rows[0]["tier"]} skip sizes unavailable: {exc}')
         finally:
-            for row in rows:
-                self.record(row)
+            self.record_many(all_rows)
 
     def origin_listing(self, repo, fresh=False):
         if fresh or repo not in self.listings:
@@ -1023,17 +1269,80 @@ class Reclaimer:
                     raise ValueError('origin URL is rewritten to another repository')
                 result = hosts.controller(['git', 'ls-remote', '--', url], git_noninteractive=True)
             except subprocess.CalledProcessError as exc:
+                if access_denied(exc.stderr):
+                    raise ValueError(report.GITHUB_AUTH_HOLD) from None
                 if b'remote: Repository not found.' in (exc.stderr or b''):
                     raise ValueError('UNIQUE: GitHub repository not found: ' + repo) from None
                 raise RuntimeError(f'Git origin lookup failed for {display_remote(url)} (exit {exc.returncode})') from None
             self.listings[repo] = result.stdout.decode()
         return self.listings[repo]
 
+    def mirror_listing(self, repo, fresh):
+        url = 'https://github.com/' + repo + '.git'
+        if fresh or url not in self.listings:
+            command = ['git', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+                       '-c', f'http.{url}.sslVerify=true', '-c', f'http.{url}.followRedirects=false', 'ls-remote']
+            env = dict(os.environ, GIT_ALLOW_PROTOCOL='https', GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='Never')
+            env.pop('GIT_SSL_NO_VERIFY', None)
+            options = dict(capture_output=True, text=True, check=True, timeout=180, env=env)
+            try:
+                effective = subprocess.run([*command, '--get-url', '--', url], **options).stdout.strip()
+                if effective != url:
+                    raise ValueError('selected push URL is rewritten')
+                result = subprocess.run([*command, '--', url], **options)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError('selected push remote lookup timed out') from None
+            except subprocess.CalledProcessError as exc:
+                if access_denied(exc.stderr):
+                    raise ValueError(report.GITHUB_AUTH_HOLD) from None
+                raise RuntimeError(f'selected push remote lookup failed (exit {exc.returncode})') from None
+            self.listings[url] = result.stdout
+        return self.listings[url]
+
+    def push_options(self, state=None):
+        name = self.config.get('push_remote')
+        if not name:
+            return {}
+        return {'push_remote': name} if state is None else {'push_remote': name, 'origin': state['origin']}
+
+    def mirror_proof(self, path, fresh, options):
+        local = self.ask('repo', path, fresh, **options)
+        selected = push_repository(local['remote'])
+        repos = {selected.casefold(): selected}
+        if github_url(local['origin']):
+            origin = repository(local['origin'])
+            repos.setdefault(origin.casefold(), origin)
+        if not self.github:
+            raise ValueError('selected push remote requires a GitHub pull request check')
+        if local['shared_stash']:
+            raise ValueError('IN USE: uncommitted work or stashes')
+        listing = self.mirror_listing(selected, fresh)
+        state = probe(self.host, 'repo', path=path, listing=listing, **options)
+        if any(state[key] != local[key] for key in ('remote', 'origin', 'head', 'branch')) or state['shared_stash']:
+            raise ValueError('Git state changed during selected remote proof')
+        prs = []
+        for repo in repos.values():
+            key = repo, state['branch'], state['head']
+            if fresh or key not in self.prs:
+                found = self.pull_requests(*key)
+                if found is None:
+                    raise ValueError('IN USE: pull request state unknown without the GitHub CLI')
+                self.prs[key] = found
+            prs.extend(self.prs[key])
+        if (state['ignored'] or state['reflog']) and (
+                self.config.get('archive_before_delete', 'on') == 'off' or self.config.get('backup_copy_check', 'on') == 'off'):
+            raise ValueError('ignored files or unpublished reflog history require a verified archive')
+        return state, deduplicate_prs(prs), listing
+
     def proof(self, path, fresh=False):
+        if options := self.push_options():
+            return self.mirror_proof(path, fresh, options)
         local = self.ask('repo', path, fresh)
         repo = repository(local['remote'])
         listing = self.origin_listing(repo, fresh)
-        state = probe(self.host, 'repo', path=path, listing=listing)
+        prepared = None if fresh else self.prefetched.get(('proof', path, None))
+        state = (prepared[1].copy() if prepared and prepared[0] == listing
+                 else probe(self.host, 'repo', path=path, listing=listing))
         if state['remote'] != local['remote']:
             raise ValueError('origin changed during Git proof')
         key = repo, state['branch'], state['head']
@@ -1051,57 +1360,78 @@ class Reclaimer:
         if len(paths) < 2:
             return paths
         measured = {}
-        for start in range(0, len(paths), BATCH):
+        for start in range(0, len(paths), SIZE_BATCH):
             self.check_deadline('while measuring Git checkouts; 0 items done')
             seconds = SIZE_SECONDS
             if self.deadline is not None:
                 seconds = min(seconds, max(0, self.deadline - time.monotonic()))
-            chunk = paths[start:start + BATCH]
+            if seconds <= 0:
+                break
+            chunk = paths[start:start + SIZE_BATCH]
             try:
                 sizes = probe(self.host, 'sizes', paths=chunk, seconds=seconds, parallel=True, timeout=seconds + 30)
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                 continue
             measured.update((path, size['bytes']) for path, size in zip(chunk, sizes))
+            self.measured.update((path, size['bytes']) for path, size in zip(chunk, sizes) if size.get('complete'))
         return sorted(paths, key=lambda path: -measured.get(path, 0))
 
-    def worktree_paths(self, paths):
-        if self.apply:
-            if 'worktree' in self.config['live']:
-                paths = self.largest_git_paths(paths)
-            yield from paths
-            return
-        for start in range(0, len(paths), BATCH):
+    def worktree_paths(self, paths, agent_paths):
+        if self.apply and 'worktree' in self.config['live']:
+            paths = self.largest_git_paths(paths)
+        for start in range(0, len(paths), GIT_BATCH):
             self.check_deadline(f'after {start} of {len(paths)} items')
-            chunk = paths[start:start + BATCH]
+            chunk = paths[start:start + GIT_BATCH]
             if len(chunk) > 1:
-                self.prefetch_worktree_prs(chunk)
+                self.prefetch_worktree_prs(chunk, agent_paths)
+                guarded = [path for (op, path, _), reply in self.prefetched.items()
+                           if op == 'guard' and 'result' in reply]
+                if guarded and self.host.kind != 'powershell':
+                    self.checked.update(self.protection.batch(guarded, allow_git=True,
+                                                              internal_links=agent_paths.intersection(guarded)))
             try:
                 yield from chunk
             finally:
-                for path in chunk:
-                    self.prefetched.pop(('repo', path, None), None)
+                self.prefetched.clear()
 
-    def prefetch_worktree_prs(self, paths):
-        if not self.github:
-            return
+    def prefetch_repos(self, paths, *, clones=False):
+        if self.push_options():
+            return []
         try:
+            if clones:
+                origins = probe(self.host, 'batch', requests=[dict(operation='origin', path=path) for path in paths])
+                for path, result in zip(paths, origins):
+                    if 'result' in result:
+                        try:
+                            repository(result['result'])
+                        except ValueError as exc:
+                            self.prefetched['repo', path, None] = dict(error=str(exc), value=True)
+                paths = [path for path in paths if ('repo', path, None) not in self.prefetched]
+                if not paths:
+                    return []
             results = probe(self.host, 'batch', requests=[dict(operation='repo', path=path) for path in paths])
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-            return
-        keys = {}
+            return []
+        for path, result in zip(paths, results):
+            self.prefetched['repo', path, None] = result
+        return results
+
+    def prefetch_worktree_prs(self, paths, agent_paths):
+        results = self.prefetch_repos(paths)
+        keys, listings, checks = {}, {}, []
         for path, result in zip(paths, results):
             self.check_deadline('while preparing worktree PR checks')
-            self.prefetched['repo', path, None] = result
             local = result.get('result')
             if local is None or local['dirty'] or local['stashes']:
                 continue
             try:
                 repo = repository(local['remote'])
-                self.origin_listing(repo)
+                listings[repo] = self.origin_listing(repo)
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                 continue
+            checks.append(dict(operation='repo', path=path, origin=repo))
             key = repo, local['branch'], local['head']
-            if key not in self.prs and (key[1] or key[2]):
+            if self.github and key not in self.prs and (key[1] or key[2]):
                 keys[key] = None
         keys = list(keys)
         for start in range(0, len(keys), PR_BATCH):
@@ -1110,6 +1440,53 @@ class Reclaimer:
                 self.prs.update(pull_requests_batch(keys[start:start + PR_BATCH]))
             except (RuntimeError, ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
                 continue
+        try:
+            if checks:
+                replies = probe(self.host, 'batch', requests=checks, listings=listings)
+                for check, reply in zip(checks, replies):
+                    if 'result' in reply:
+                        self.prefetched['proof', check['path'], None] = (listings[check['origin']], reply['result'])
+            if not self.activity or self.activity['blocked']:
+                return
+            requests = []
+            for path, result in zip(paths, results):
+                local = result.get('result')
+                if not local or local['stashes']:
+                    continue
+                agent = path in agent_paths and local['agent_worktree']
+                state = self.prefetched.get(('proof', path, None), (None, local))[1]
+                prs = []
+                if not state['dirty']:
+                    try:
+                        repo = repository(state['remote'])
+                    except ValueError:
+                        continue
+                    prs = self.prs.get((repo, state['branch'], state['head']), [])
+                if any(row['state'] == 'OPEN' for row in prs):
+                    continue
+                abandoned = bool(completion(state, prs))
+                days = self.worktree_days(path, agent, abandoned, state['merged'])
+                requests.extend((dict(operation='guard', path=path, agent=agent, exclude=self.rules.get('exclude', []),
+                                      **self.guard_options(days, abandoned or self.gated('worktree'))),
+                                 dict(operation='context', path=path),
+                                 dict(operation='repositories', path=path, reject_bare=True)))
+            if requests:
+                replies = probe(self.host, 'batch', requests=requests, activity=self.activity)
+                for request, reply in zip(requests, replies):
+                    self.prefetched[request['operation'], request['path'], request.get('days')] = reply
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            return
+
+    def worktree_days(self, path, agent, abandoned, merged=False):
+        if agent:
+            days = max(reclaim_probe.AGENT_WORKTREE_IDLE_DAYS, self.config.get('wait_period_days', 0))
+            if abandoned and rules.agent_tier(self.config, self.host, 'cold-archive'):
+                days = max(days, self.config['abandoned_idle_days'])
+            return days
+        if abandoned:
+            return self.config['abandoned_idle_days']
+        days = self.config['worktree_idle_days']
+        return self.waiting_days(path, min(days, WORKTREE_MERGED_DAYS) if merged else days)
 
     def merged(self, *check):
         if not self.github:
@@ -1145,10 +1522,15 @@ class Reclaimer:
                 continue
             for request, result in zip(chunk, results):
                 self.prefetched[request['operation'], request['path'], request.get('days')] = result
+        contexts = list(dict.fromkeys(reply['result'] for (op, _, _), reply in self.prefetched.items()
+                                      if op == 'context' and reply.get('result')))
+        for start in range(0, len(contexts), GIT_BATCH):
+            self.check_deadline('while checking enclosing archive repositories')
+            self.prefetch_repos(contexts[start:start + GIT_BATCH])
 
     def load_activity(self):
         if self.activity is None:
-            self.activity = probe(self.host, 'activity')
+            self.activity = probe(self.host, 'activity', save_cache=self.apply)
             for note in self.activity['notes'] + self.activity['blocked']:
                 if note not in self.report.notes:
                     self.report.notes.append(note)
@@ -1176,15 +1558,19 @@ class Reclaimer:
         options = self.guard_options(days, gated)
         if agent:
             options['agent'] = True
-        info = self.ask('guard', path, fresh or agent, activity=self.activity, **options)
+            options['exclude'] = self.rules.get('exclude', [])
+        info = self.ask('guard', path, fresh, activity=self.activity, **options)
         context = self.ask('context', path, fresh)
-        contexts = (probe(self.host, 'repositories', path=path, reject_bare=True)
+        contexts = (self.ask('repositories', path, fresh or archive, reject_bare=True)
                     if self.config.get('archive_before_delete', 'on') == 'off' or abandoned or agent
                     else self.ask('repositories', path, fresh))
         if context and context not in contexts:
             contexts.append(context)
         for context in contexts:
-            state = probe(self.host, 'repo', path=context, stub_ok=True)
+            if not fresh and context in self.linked_repos:
+                raise ValueError('IN USE: repository owns other registered worktrees')
+            state = (self.ask('repo', context, False) if not fresh and 'result' in self.prefetched.get(('repo', context, None), {})
+                     else probe(self.host, 'repo', path=context, stub_ok=True))
             if state is None:
                 note = f'Not a repository, skipped: {context}: .git holds no HEAD, index, refs or reflogs'
                 if note not in self.report.notes:
@@ -1200,7 +1586,10 @@ class Reclaimer:
             if archive and (same or inside) and state['worktree']:
                 raise ValueError('registered worktree must use Git retirement')
             if not state['worktree'] and state['linked_worktrees']:
+                self.linked_repos.add(context)
                 raise ValueError('IN USE: repository owns other registered worktrees')
+            if archive and (state['dirty'] or state['stashes']):
+                raise ValueError('IN USE: uncommitted work or stashes')
             if not state['worktree'] and (inside or archive and same):
                 problem = 'IN USE: uncommitted work or stashes' if state['dirty'] or state['stashes'] else ''
                 if problem:
@@ -1217,7 +1606,8 @@ class Reclaimer:
                         problem = 'IN USE: open pull request'
             else:
                 state, prs, _ = self.proof(context, fresh)
-                problem = '' if abandoned and same and self.github and abandoned_work(state, prs, agent) else completion(state, prs)
+                cold = agent and rules.agent_tier(self.config, self.host, 'cold-archive')
+                problem = '' if abandoned and same and self.github and abandoned_work(state, prs, agent, cold) else completion(state, prs)
             if problem:
                 raise ValueError(problem)
             allow_git = True
@@ -1237,8 +1627,13 @@ class Reclaimer:
         blocked(reason)
         return info
 
+    def discover(self):
+        presets = (self.host.kind == 'posix' and self.config.get('agent_presets', False)
+                   and self.host.name in self.config.get('agent_worktree_hosts', ()))
+        return probe(self.host, 'discover', roots=self.rules.get('roots', []), presets=presets)
+
     def worktrees(self):
-        discovery = self.discovery = probe(self.host, 'discover', roots=self.rules.get('roots', []))
+        discovery = self.discovery = self.discover()
         paths = self.discovered = discovery['paths']
         self.report.errors.extend('Worktree discovery incomplete: ' + error for error in discovery['errors'])
         self.report.notes.extend(discovery['notes'])
@@ -1249,18 +1644,28 @@ class Reclaimer:
                 and self.config.get('archive_before_delete', 'on') == 'on'
                 and self.config.get('backup_copy_check', 'on') == 'on'):
             agent_paths = {path for path in paths if reclaim_probe.agent_path(path)}
-        self.checked = (self.protection.batch(paths, allow_git=True, internal_links=agent_paths)
-                        if self.host.kind != 'powershell' else {})
+        held = {}
+        if paths:
+            try:
+                self.load_activity()
+                minimum = min(self.config['abandoned_idle_days'], reclaim_probe.AGENT_WORKTREE_IDLE_DAYS,
+                              self.config.get('wait_period_days', min(self.config['worktree_idle_days'], WORKTREE_MERGED_DAYS)))
+                held = probe(self.host, 'busy', paths=paths, activity=self.activity,
+                             broad=self.broad_cwds(), days=minimum, worktrees=True, agent_paths=sorted(agent_paths))
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                held = {}
+            paths = [path for path in paths if path not in held]
         try:
-            for done, path in enumerate(self.worktree_paths(paths)):
+            for done, path in enumerate(self.worktree_paths(paths, agent_paths)):
                 self.check_deadline(f'after {done} of {len(paths)} items')
                 size = 0; days = None
+                tier = 'worktree'
                 rule = self.rule('roots', discovery['roots'][path])
                 try:
                     local = self.ask('repo', path, False)
                     agent = path in agent_paths and local['agent_worktree']
-                    abandoned_days = (max(reclaim_probe.AGENT_WORKTREE_IDLE_DAYS, self.config.get('wait_period_days', 0))
-                                      if agent else self.config['abandoned_idle_days'])
+                    cold = agent and rules.agent_tier(self.config, self.host, 'cold-archive')
+                    abandoned_days = self.worktree_days(path, agent, True)
                     if local['stashes'] or local['dirty'] and not self.idle_enough(path, abandoned_days, agent):
                         raise ValueError('IN USE: uncommitted work or stashes')
                     try:
@@ -1272,21 +1677,19 @@ class Reclaimer:
                     reason = completion(state, prs)
                     if reason.startswith('UNIQUE: unpushed'):
                         reason += ': head ' + state['head'][:12] + ' is not on ' + display_remote(state['remote'])
-                    if reason and self.github and abandoned_work(state, prs, agent):
+                    if reason and self.github and abandoned_work(state, prs, agent, cold):
                         days = abandoned_days
+                        if cold:
+                            tier = 'cold-archive'
                         self.abandoned(path, rule, days, state, prs, reason, agent)
                         continue
                     if local['dirty']:
                         raise ValueError('IN USE: uncommitted work or stashes')
                     if reason:
                         raise ValueError(reason)
-                    days = (min(self.config['worktree_idle_days'], WORKTREE_MERGED_DAYS)
-                            if state['merged'] else self.config['worktree_idle_days'])
-                    days = self.waiting_days(path, days)
-                    if agent:
-                        days = abandoned_days
-                        if state['index_only'] or any(row['state'] == 'OPEN' for row in prs):
-                            raise ValueError('IN USE: active Git work')
+                    days = self.worktree_days(path, agent, False, state['merged'])
+                    if agent and (state['index_only'] or any(row['state'] == 'OPEN' for row in prs)):
+                        raise ValueError('IN USE: active Git work')
                     if self.config.get('archive_before_delete', 'on') == 'off':
                         if state['reflog']:
                             raise ValueError('unpublished reflog history requires archive_before_delete')
@@ -1297,14 +1700,14 @@ class Reclaimer:
                     size = info['bytes']
                     ident = item_id(self.host.name, 'worktree', path, info, state['head'])
                     if not self.apply or 'worktree' not in self.config['live']:
-                        self.log('worktree', path, 'would remove worktree', size,
+                        self.log('worktree', path, 'would remove worktree', info['freeable'],
                                  'DURABLE ELSEWHERE: current head is published and merged/closed; ' +
                                  ('unique reflog history and ' if state['reflog'] else '') + ('ignored data require a verified NAS copy' if self.config.get('archive_before_delete', 'on') != 'off' and self.config.get('backup_copy_check', 'on') != 'off' else
                                   'archive enabled; copy check disabled' if self.config.get('archive_before_delete', 'on') != 'off' else 'archive disabled by rules')
                                  if state['ignored'] or state['reflog'] else
                                  'DURABLE ELSEWHERE: clean published head is merged/closed',
                                  head=state['head'], branch=state['branch'], remote=state['remote'],
-                                 merged=state['merged'], rule=rule, idle_days=days, id=ident, approval=gated,
+                                 merged=state['merged'], rule=rule, idle_days=days, id=ident, approval=gated, allocated_bytes=size, **linked_outside(info),
                                  pull_requests=[row['url'] for row in prs if row['headRefOid'] == state['head']])
                         continue
                     if gated:
@@ -1319,13 +1722,14 @@ class Reclaimer:
                             raise ValueError(APPROVAL_STALE)
                         return checked
                     if self.limit_reached:
-                        raise ValueError(LIMIT_REACHED)
+                        raise LimitReached(size)
                     probe(self.host, 'allowed', path=path, worktree=True)
                     fresh = recheck()['bytes']
                     self.budget(fresh, reserve=False, skip_oversized=True)
                     manifest = None; saved = None; security = None
                     if agent:
-                        state['reflog'] = probe(self.host, 'repo', path=path, listing=listing, abandoned=True)['reflog']
+                        state['reflog'] = probe(self.host, 'repo', path=path, listing=listing, abandoned=True,
+                                                **self.push_options())['reflog']
                     if agent or state['ignored'] or state['reflog']:
                         saved, manifest, security, drive = self.copy_source(path, recheck, state['reflog'], agent)
                     current, current_prs, listing = self.proof(path, True)
@@ -1337,86 +1741,104 @@ class Reclaimer:
                     removed = probe(self.host, 'remove', path=path, days=days, protected=self.rules.get('protected', []), broad=self.broad_cwds(),
                                     head=state['head'], branch=current['branch'], remote=current['remote'],
                                     listing=listing, manifest=manifest, security=security, keep=self.keep(saved),
-                                    agent=agent, reflog=state['reflog'], digest=info['digest'] if gated else None)
+                                    agent=agent, exclude=self.rules.get('exclude', []),
+                                    reflog=state['reflog'], digest=info['digest'] if gated else None,
+                                    **self.push_options(current))
+                    recovery, fields = self.recovery(saved, worktree=True, agent=agent)
                     action = 'remove worktree and local branch' if removed['branch_removed'] else 'remove worktree; retain local branch'
-                    self.log('worktree', path, action, size,
-                             'DURABLE ELSEWHERE: published merged/closed head; clean, no process, T3 or Codex use' +
+                    self.log('worktree', path, action, info['freeable'],
+                             'DURABLE ELSEWHERE: published merged/closed head; clean, no process or coding-agent use' +
                              (('; ignored files SHA-256 verified at ' if self.config.get('backup_copy_check', 'on') != 'off' else '; copy check disabled; archive at ') + saved.archive_path if saved else '') +
-                             ('; unique reflog commits bundled in head.bundle' if state['reflog'] else ''),
+                             ('; unique reflog commits bundled in head.bundle' if state['reflog'] else '') + recovery,
                              head=removed['head'], branch=removed['branch'], remote=removed['remote'],
-                             merged=removed['merged'] or current['merged'], rule=rule, idle_days=days,
-                             pull_requests=[row['url'] for row in current_prs if row['headRefOid'] == removed['head']])
+                             merged=removed['merged'] or current['merged'], rule=rule, idle_days=days, allocated_bytes=size,
+                             pull_requests=[row['url'] for row in current_prs if row['headRefOid'] == removed['head']], **fields)
                     if gated:
                         self.consume(ident)
                 except ValueError as exc:
-                    self.skip('worktree', path, size, str(exc), rule=rule, idle_days=days)
+                    self.skip(tier, path, size, exc, rule=rule, idle_days=days)
                 except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                    self.log('worktree', path, 'error', size, describe(exc), rule=rule, idle_days=days)
+                    self.log(tier, path, 'error', size, describe(exc), rule=rule, idle_days=days)
         finally:
+            self.checked.clear()
+            for path, reason in held.items():
+                self.skip('worktree', path, 0, reason, rule=self.rule('roots', discovery['roots'][path]), idle_days=None)
             self.size_skips()
 
     def idle_enough(self, path, days, agent):
         try:
             self.load_activity()
-            probe(self.host, 'guard', path=path, activity=self.activity,
-                  agent=agent, **self.guard_options(days, True))
+            self.ask('guard', path, False, activity=self.activity, exclude=self.rules.get('exclude', []),
+                     agent=agent, **self.guard_options(days, True))
         except ValueError:
             return False
         return not self.activity['blocked']
 
     def abandoned(self, path, rule, days, state, prs, reason, agent=False):
+        cold = agent and rules.agent_tier(self.config, self.host, 'cold-archive')
+        tier = 'cold-archive' if cold else 'worktree'
+        index_digest = state['index_digest'] if cold else None
+        if self.push_options() and (self.config.get('archive_before_delete', 'on') == 'off'
+                                    or self.config.get('backup_copy_check', 'on') == 'off'):
+            raise ValueError('abandoned work needs a verified archive')
         try:
             info = self.safe(path, days, True, gated=True, abandoned=True, agent=agent)
         except ValueError:
             raise ValueError(reason) from None
-        size = info['bytes']
-        ident = item_id(self.host.name, 'worktree', path, info, 'abandoned ' + state['head'])
-        contents = 'source' if agent else 'whole tree'
+        size = info['freeable']
+        identity = ([state['head'], state['branch'], state['remote'], index_digest, self.config['rules_sha256']]
+                    if cold else 'abandoned ' + state['head'])
+        ident = item_id(self.host.name, tier, path, info, identity)
+        contents = 'whole tree including ignored files, staged index' if cold else 'source' if agent else 'whole tree'
         why = f'ABANDONED: {reason}; idle {days} days; approval required; {contents} and Git history go to a verified NAS copy'
-        fields = dict(rule=rule, idle_days=days, head=state['head'], branch=state['branch'], remote=state['remote'],
+        fields = dict(rule=rule, idle_days=days, allocated_bytes=info['bytes'],
+                      head=state['head'], branch=state['branch'], remote=state['remote'],
                       pull_requests=[row['url'] for row in prs if row['headRefOid'] == state['head']])
-        if not self.apply or 'worktree' not in self.config['live']:
-            self.log('worktree', path, 'would archive abandoned worktree', size, why,
-                     merged=state['merged'], id=ident, approval=True, **fields)
+        if not self.apply or tier not in self.config['live']:
+            self.log(tier, path, 'would archive abandoned worktree', size, why,
+                     merged=state['merged'], id=ident, approval=True, **linked_outside(info), **fields)
             return
         if self.config.get('archive_before_delete', 'on') == 'off' or self.config.get('backup_copy_check', 'on') == 'off':
             raise ValueError(f'{reason}; abandoned work needs archive_before_delete and backup_copy_check')
         try:
-            self.check_approval(ident, 'worktree', path)
+            self.check_approval(ident, tier, path)
         except ValueError as exc:
             raise ValueError(f'{reason}; {exc}') from None
         def still_abandoned():
             current, current_prs, listing = self.proof(path, True)
-            if current['head'] != state['head'] or not self.github or not abandoned_work(current, current_prs, agent):
+            if (current['head'] != state['head'] or not self.github or not abandoned_work(current, current_prs, agent, cold)
+                    or cold and any(current[key] != state[key] for key in ('branch', 'remote', 'index_digest'))):
                 raise ValueError('Git state changed after preview')
             return current, listing
         def recheck():
             still_abandoned()
             checked = self.safe(path, days, True, True, gated=True, abandoned=True, agent=agent)
-            if item_id(self.host.name, 'worktree', path, checked, 'abandoned ' + state['head']) != ident:
+            if item_id(self.host.name, tier, path, checked, identity) != ident:
                 raise ValueError(APPROVAL_STALE)
             return checked
         if self.limit_reached:
-            raise ValueError(LIMIT_REACHED)
+            raise LimitReached(info['bytes'])
         probe(self.host, 'allowed', path=path, worktree=True)
         fresh = recheck()['bytes']
         self.budget(fresh, reserve=False, skip_oversized=True)
         _, listing = still_abandoned()
-        reflog = probe(self.host, 'repo', path=path, listing=listing, abandoned=True)['reflog']
-        saved, manifest, security, drive = self.copy_source(path, recheck, reflog, agent)
+        reflog = probe(self.host, 'repo', path=path, listing=listing, abandoned=True, **self.push_options())['reflog']
+        saved, manifest, security, drive = self.copy_source(path, recheck, reflog, agent, index_digest=index_digest)
         current, listing = still_abandoned()
         self.archive_present(path, drive, saved)
         self.budget(max(fresh, saved.original_bytes), skip_oversized=True)
         removed = probe(self.host, 'remove', path=path, days=days, protected=self.rules.get('protected', []), broad=self.broad_cwds(),
                         head=state['head'], branch=current['branch'], remote=current['remote'], listing=listing,
                         manifest=manifest, security=security, keep=self.keep(saved), reflog=reflog,
-                        digest=info['digest'], abandoned=True, agent=agent)
-        self.log('worktree', path, 'archive abandoned worktree; retain local branch', size,
-                 why + '; SHA-256 verified at ' + saved.archive_path, merged=removed['merged'], **fields)
+                        digest=info['digest'], abandoned=True, agent=agent, exclude=self.rules.get('exclude', []),
+                        index_digest=index_digest, **self.push_options(current))
+        recovery, restore = self.recovery(saved, worktree=not cold, agent=agent and not cold)
+        self.log(tier, path, 'archive abandoned worktree; retain local branch', size,
+                 why + recovery + '; SHA-256 verified at ' + saved.archive_path, merged=removed['merged'], **fields, **restore)
         self.consume(ident)
 
     def clone_state(self, path, fresh=False):
-        local = probe(self.host, 'repo', path=path)
+        local = self.ask('repo', path, fresh)
         if local['dirty'] or local['stashes']:
             raise ValueError('IN USE: uncommitted work or stashes')
         if 'nas_root' not in self.config and local['ignored']:
@@ -1427,25 +1849,46 @@ class Reclaimer:
         reason = completion(state, prs)
         if reason:
             raise ValueError(reason)
+        destination = 'GitHub origin'
+        if self.push_options():
+            listing = '\n'.join(f'{oid} {ref}' for ref, oid in state['verified_refs'].items())
+            destination = 'the selected remote'
         found = probe(self.host, 'clone', path=path, listing=listing)
         if found['unique_refs']:
-            raise ValueError('UNIQUE: local refs not on GitHub origin: ' + ', '.join(found['unique_refs'][:5]))
+            raise ValueError(f'UNIQUE: local refs not on {destination}: ' + ', '.join(found['unique_refs'][:5]))
         if found['reflog']:
-            raise ValueError(f"UNIQUE: {len(found['reflog'])} reflog commits not on GitHub origin")
+            raise ValueError(f"UNIQUE: {len(found['reflog'])} reflog commits not on {destination}")
         return state
 
+    def clone_key(self, path, fresh=True):
+        options = self.push_options()
+        state = self.ask('repo', path, fresh, **options)
+        if state['worktree']:
+            raise ValueError('not a standalone checkout')
+        parse = push_repository if options else repository
+        return parse(state['remote']).casefold()
+
     def clones(self):
-        discovery = self.discovery or probe(self.host, 'discover', roots=self.rules.get('roots', []))
+        discovery = self.discovery or self.discover()
         paths = discovery['clones']
+        destination = 'the selected remote' if self.push_options() else 'GitHub'
         repos = {}
         for done, path in enumerate(paths):
             self.check_deadline(f'while preparing, after {done} of {len(paths)} clone probes; 0 items done')
+            if done % GIT_BATCH == 0:
+                self.prefetch_repos(paths[done:done + GIT_BATCH], clones=True)
             try:
-                repos[path] = repository(probe(self.host, 'repo', path=path)['remote']).casefold()
+                repos[path] = self.clone_key(path, fresh=False)
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 repos[path] = exc
         self.check_deadline('while preparing, before the protection check; 0 items done')
-        self.checked = self.protection.batch(paths, allow_git=True) if self.host.kind != 'powershell' else {}
+        counts = Counter(key for key in repos.values() if isinstance(key, str))
+        clean = [path for path in paths if isinstance(repos[path], str)
+                 and not any(self.prefetched.get(('repo', path, None), {}).get('result', {}).get(key)
+                             for key in ('dirty', 'stashes', 'linked_worktrees'))]
+        single = {path for path in clean if counts[repos[path]] == 1}
+        candidates = [path for path in clean if path not in single]
+        self.checked = self.protection.batch(candidates, allow_git=True) if candidates and self.host.kind != 'powershell' else {}
         days = self.config.get('wait_period_days', self.config['worktree_idle_days'])
         gone = set()
         def keeper(path, key):
@@ -1453,15 +1896,17 @@ class Reclaimer:
                 if other == path or other in gone or repos[other] != key or other.startswith((path + '/', path + '\\')):
                     continue
                 try:
-                    state = probe(self.host, 'repo', path=other)
-                    if not state['worktree'] and repository(state['remote']).casefold() == key:
+                    if self.clone_key(other) == key:
                         return
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                     continue
             raise ValueError('KEEP: only checkout of ' + key + ' on this host')
         try:
-            ordered = sorted(paths, key=lambda item: (len(item), item), reverse=True)
-            for done, path in enumerate(self.largest_git_paths(ordered)):
+            ordered = sorted(candidates, key=lambda item: (len(item), item), reverse=True)
+            pending = self.largest_git_paths(ordered)
+            deferred = set(paths).difference(candidates)
+            pending.extend(path for path in paths if path in deferred)
+            for done, path in enumerate(pending):
                 self.check_deadline(f'after {done} of {len(paths)} items')
                 size = 0
                 rule = self.rule('roots', discovery['roots'][path])
@@ -1469,20 +1914,23 @@ class Reclaimer:
                     key = repos[path]
                     if not isinstance(key, str):
                         raise key
+                    if path in single:
+                        raise ValueError('KEEP: only checkout of ' + key + ' on this host')
                     state = self.clone_state(path)
                     keeper(path, key)
                     info = self.safe(path, days, True, gated=True)
                     size = info['bytes']
                     ident = item_id(self.host.name, 'clone', path, info, state['head'])
                     if not self.apply or 'clone' not in self.config['live']:
-                        if size <= self.limit('max_gib_per_run') * 1024**3:
+                        if info['bytes'] <= self.limit('max_gib_per_run') * 1024**3:
                             gone.add(path)
-                        self.log('clone', path, 'would remove clone', size,
-                                 'DURABLE ELSEWHERE: every local ref, HEAD and reflog is on GitHub; another checkout remains; ' +
+                        self.log('clone', path, 'would remove clone', info['freeable'],
+                                 f'DURABLE ELSEWHERE: every local ref, HEAD and reflog is on {destination}; another checkout remains; ' +
                                  ('the clone requires a verified NAS copy' if self.config.get('archive_before_delete', 'on') != 'off' and self.config.get('backup_copy_check', 'on') != 'off' else
                                   'archive enabled; copy check disabled' if self.config.get('archive_before_delete', 'on') != 'off' else 'archive disabled by rules'),
                                  head=state['head'], branch=state['branch'], remote=state['remote'],
-                                 rule=rule, idle_days=days, id=ident, approval=True)
+                                 rule=rule, idle_days=days, id=ident, approval=True, allocated_bytes=size,
+                                 **linked_outside(info))
                         continue
                     self.check_approval(ident, 'clone', path)
                     def recheck():
@@ -1495,7 +1943,7 @@ class Reclaimer:
                             raise ValueError(APPROVAL_STALE)
                         return checked
                     if self.limit_reached:
-                        raise ValueError(LIMIT_REACHED)
+                        raise LimitReached(size)
                     probe(self.host, 'allowed', path=path, worktree=True)
                     fresh = recheck()['bytes']
                     self.budget(fresh, reserve=False, skip_oversized=True)
@@ -1506,79 +1954,196 @@ class Reclaimer:
                     probe(self.host, 'remove', path=path, days=days, protected=self.rules.get('protected', []), broad=self.broad_cwds(), clone=True,
                           manifest=manifest, security=security, keep=self.keep(saved), digest=info['digest'])
                     gone.add(path)
-                    self.log('clone', path, 'remove clone', size,
-                             'DURABLE ELSEWHERE: every local ref, HEAD and reflog is on GitHub; clean, idle, not in use; another checkout remains; ' +
-                             (('every file SHA-256 verified at ' if self.config.get('backup_copy_check', 'on') != 'off' else 'Archive copy check disabled; copy at ') + saved.archive_path if saved else 'archive disabled by rules'),
-                             head=state['head'], branch=state['branch'], remote=state['remote'], rule=rule, idle_days=days)
+                    recovery, fields = self.recovery(saved)
+                    self.log('clone', path, 'remove clone', info['freeable'],
+                             f'DURABLE ELSEWHERE: every local ref, HEAD and reflog is on {destination}; clean, idle, not in use; another checkout remains; ' +
+                             (('every file SHA-256 verified at ' if self.config.get('backup_copy_check', 'on') != 'off' else 'Archive copy check disabled; copy at ') + saved.archive_path if saved else 'archive disabled by rules') + recovery,
+                             head=state['head'], branch=state['branch'], remote=state['remote'], rule=rule, idle_days=days,
+                             allocated_bytes=size, **fields)
                     self.consume(ident)
                 except ValueError as exc:
-                    self.skip('clone', path, size, str(exc), rule=rule, idle_days=days)
+                    self.skip('clone', path, size, exc, rule=rule, idle_days=days)
                 except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                     self.log('clone', path, 'error', size, str(exc), rule=rule, idle_days=days)
         finally:
+            self.checked.clear()
+            for path in paths:
+                self.prefetched.pop(('repo', path, None), None)
             self.size_skips()
 
-    def rebuilds(self):
+    def dehydrate(self):
+        if rules.agent_tier(self.config, self.host, 'dehydrate'):
+            self.rebuilds(dehydrate=True)
+
+    def rebuild_probes(self, requests, **shared):
+        try:
+            replies = probe(self.host, 'batch', requests=requests, **shared)
+            if isinstance(replies, list) and len(replies) == len(requests):
+                return replies
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            pass
+        replies = []
+        for request in requests:
+            self.check_deadline(f"while checking {request['path']}")
+            try:
+                replies.append(dict(result=probe(self.host, **request, **shared)))
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                replies.append(dict(error=describe(exc), value=isinstance(exc, ValueError)))
+        return replies
+
+    def rebuilds(self, *, dehydrate=False):
         if self.host.kind != 'posix':
             self.report.notes.append('Rebuildable cache pass skipped: POSIX hosts only')
             return
-        discovery = self.discovery or probe(self.host, 'discover', roots=self.rules.get('roots', []))
+        discovery = self.discovery or self.discover()
         days = self.config.get('wait_period_days', self.config['worktree_idle_days'])
-        removed = {row['path'] for row in self.report.actions if row['action'].startswith('remove')}
+        removed = {row['path'] for row in self.report.actions if row['action'].startswith(('remove', 'archive abandoned'))}
+        preview = self.config.get('agent_preview') and not self.apply
+        inventory_reason = ''
+        if dehydrate:
+            days = max(reclaim_probe.AGENT_WORKTREE_IDLE_DAYS, days)
+            if self.config.get('agent_preview'):
+                self.report.notes.append(f"Agent presets found {len(discovery['paths'])} linked worktrees and "
+                                         f"{len(discovery['clones'])} repositories. Local preview only.")
+            try:
+                self.load_activity()
+                inventory_reason = '; '.join(self.activity['blocked'])
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                if not preview:
+                    raise
+                inventory_reason = describe(exc)
+            if inventory_reason:
+                if not preview:
+                    self.report.errors.append('Dehydration skipped because activity checks failed: ' + inventory_reason)
+                    return
+                self.report.notes.append('Build inventory only. Activity checks incomplete: ' + inventory_reason)
+            if not self.discovery:
+                self.report.errors.extend('Worktree discovery incomplete: ' + error for error in discovery['errors'])
+                self.report.notes.extend(discovery['notes'])
         checkouts = [path for path in [*discovery['paths'], *discovery['clones']] if path not in removed]
+        if dehydrate and checkouts and not inventory_reason:
+            held = probe(self.host, 'busy', paths=checkouts, activity=self.activity, days=days, broad=self.broad_cwds())
+            checkouts = [path for path in checkouts if path not in held]
+            if held:
+                self.report.notes.append(f'Dehydrate skipped {len(held)} active checkouts')
         try:
-            for done, checkout in enumerate(checkouts):
+            for done in range(0, len(checkouts), GIT_BATCH):
                 self.check_deadline(f'after {done} of {len(checkouts)} checkouts')
-                try:
-                    found = probe(self.host, 'rebuildable', path=checkout)
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                    self.report.notes.append(f'Rebuildable cache scan skipped {checkout}: {describe(exc)}')
-                    continue
-                for item in found:
-                    self.rebuild(checkout, item, days, self.rule('roots', discovery['roots'][checkout]))
+                chunk = checkouts[done:done + GIT_BATCH]
+                requests = [dict(operation='rebuildable', path=path, dehydrate=dehydrate, days=days) for path in chunk]
+                replies = self.rebuild_probes(requests)
+                found = {}
+                for checkout, reply in zip(chunk, replies, strict=True):
+                    if 'error' in reply:
+                        self.report.notes.append(f"Rebuildable cache scan skipped {checkout}: {reply['error']}")
+                    elif reply['result']:
+                        found[checkout] = reply['result']
+                reasons = {}
+                if dehydrate and found and not inventory_reason:
+                    reasons = self.protection.batch(list(found), allow_git=True, dehydrate=True)
+                pending = []
+                for checkout, items in found.items():
+                    reason = inventory_reason or (reasons[checkout] if dehydrate else '')
+                    if reason and not preview:
+                        self.report.notes.append(f'Rebuildable cache scan skipped {checkout}: {reason}')
+                        continue
+                    for item in items:
+                        if dehydrate and not item.get('snapshot'):
+                            raise ValueError('dehydrate checkout snapshot missing')
+                        rule = self.rule('roots', discovery['roots'][checkout])
+                        if reason:
+                            row = self.log('dehydrate', item['path'], 'report only', 0, reason, record=False,
+                                           rule=rule, idle_days=days)
+                            self.unsized.append(row)
+                        else:
+                            pending.append((checkout, item, rule))
+                for start in range(0, len(pending), GIT_BATCH):
+                    batch = pending[start:start + GIT_BATCH]
+                    replies = [None] * len(batch)
+                    if dehydrate:
+                        checks = [dict(operation='guard', path=item['path'], rebuild=checkout,
+                                       exclude=self.rules.get('exclude', []), **self.guard_options(days, True))
+                                  for checkout, item, _ in batch]
+                        replies = self.rebuild_probes(checks, activity=self.activity)
+                    for (checkout, item, rule), reply in zip(batch, replies, strict=True):
+                        self.check_deadline(f'while scanning {checkout}')
+                        self.rebuild(checkout, item, days, rule, reply)
         finally:
             self.size_skips()
 
-    def rebuild(self, checkout, item, days, rule):
+    def rebuild(self, checkout, item, days, rule, reply=None):
         path, size = item['path'], 0
+        snapshot = item.get('snapshot')
+        tier = 'dehydrate' if snapshot else 'rebuild'
+        action = 'dehydrate' if snapshot else 'delete rebuildable cache'
         why = ('REBUILDABLE: ignored by Git and rebuilt from ' + ', '.join(PurePosixPath(proof).name for proof in item['proof'])
-               + '; idle, not in use; deleted without a NAS copy')
+               + ('; approval and a verified archive required' if snapshot else '; idle, not in use; deleted without a NAS copy'))
         try:
             self.load_activity()
             if self.activity['blocked']:
                 raise ValueError('; '.join(self.activity['blocked']))
-            info = probe(self.host, 'guard', path=path, activity=self.activity, rebuild=checkout, **self.guard_options(days, True))
+            guard = dict(rebuild=checkout, exclude=self.rules.get('exclude', []), **self.guard_options(days, True))
+            if reply is not None and 'error' in reply:
+                raise (ValueError if reply['value'] else RuntimeError)(reply['error'])
+            info = reply['result'] if reply is not None else probe(self.host, 'guard', path=path, activity=self.activity, **guard)
             size = info['bytes']
-            blocked(self.protection.reason(path, internal_links=True))
-            ident = item_id(self.host.name, 'rebuild', path, info, checkout)
-            if not self.apply:
-                self.log('rebuild', path, 'would delete rebuildable cache', size, why, rule=rule, idle_days=days, id=ident, approval=True)
+            if not snapshot:
+                blocked(self.protection.reason(path, internal_links=True))
+            identity = [checkout, snapshot, self.config['rules_sha256']] if snapshot else checkout
+            ident = item_id(self.host.name, tier, path, info, identity)
+            if not self.apply or tier not in self.config['live']:
+                self.log(tier, path, 'would ' + action, info['freeable'], why, rule=rule, idle_days=days, id=ident, approval=True,
+                         allocated_bytes=size, **linked_outside(info))
                 return
-            self.check_approval(ident, 'rebuild', path)
-            self.budget(size, skip_oversized=True)
+            self.check_approval(ident, tier, path)
+            options, fields = {}, {}
+            if snapshot:
+                self.budget(info['bytes'], reserve=False, skip_oversized=True)
+                probe(self.host, 'allowed', path=path, worktree=True)
+                def recheck():
+                    blocked(protect.collect(self.host).reason(checkout, allow_git=True, dehydrate=True))
+                    checked = probe(self.host, 'guard', path=path, **guard)
+                    if checked['digest'] != info['digest']:
+                        raise ValueError(APPROVAL_STALE)
+                saved, _, _, drive = self.copy_source(path, recheck, rebuild=True)
+                self.archive_present(path, drive, saved)
+                options.update(snapshot=snapshot, keep=self.keep(saved), host_name=self.host.name)
+                fields['restore_id'] = saved.id
+                why += '; recover with ' + self.restore_command(saved.id)
+            self.budget(info['bytes'], skip_oversized=True)
             done = probe(self.host, 'rebuild-remove', path=path, checkout=checkout, days=days, digest=info['digest'],
-                         protected=self.rules.get('protected', []), broad=self.broad_cwds())
-            self.log('rebuild', path, 'delete rebuildable cache', done['bytes'], why, rule=rule, idle_days=days)
+                         protected=self.rules.get('protected', []), broad=self.broad_cwds(),
+                         exclude=self.rules.get('exclude', []), **options)
+            self.log(tier, path, action, done['bytes'], why, rule=rule, idle_days=days, allocated_bytes=size, **fields)
             self.consume(ident)
         except ValueError as exc:
-            self.skip('rebuild', path, size, str(exc), rule=rule, idle_days=days)
+            self.skip(tier, path, size, exc, rule=rule, idle_days=days)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            self.log('rebuild', path, 'error', size, describe(exc), rule=rule, idle_days=days)
+            self.log(tier, path, 'error', size, describe(exc), rule=rule, idle_days=days)
 
     def restore_command(self, ident):
-        local = ' --local' if self.host.ssh is None and self.rules.get('ssh') else ''
+        local = ' --local' if ident.startswith('quarantine:') and self.host.ssh is None and self.rules.get('ssh') else ''
         return f'coldcleaner restore{local} {ident}'
+
+    def recovery(self, saved, *, worktree=False, agent=False):
+        if not saved or self.config.get('backup_copy_check', 'on') == 'off':
+            return '', {}
+        contents = 'a standalone repository ' if worktree else ''
+        if agent:
+            contents += 'without ignored build and cache files '
+        return f'; recover {contents}with {self.restore_command(saved.id)}', dict(restore_id=saved.id)
 
     def quarantine_policy(self):
         return dict(archive=self.rules.get('archive', []), exclude=self.rules.get('exclude', []),
-                    approval=self.gated('archive'), notes_vault=self.config.get('notes_vault', 'on'),
+                    approval='archive' in self.config.get('approval', []), notes_vault=self.config.get('notes_vault', 'on'),
                     idle=self.config.get('archive_idle_days'), wait=self.config.get('wait_period_days'))
 
     def quarantines(self):
         restored = []
+        purge = self.apply and 'archive' in self.config['live'] and not self.config.get('approved_only')
         try:
             entries = probe(self.host, 'quarantine-list', host_name=self.host.name,
-                            retire=self.apply and 'archive' in self.config['live'], policy=self.quarantine_policy())
+                            retire=purge, policy=self.quarantine_policy())
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             self.report.errors.append(f'Quarantine inventory incomplete: {exc}')
             return restored
@@ -1600,20 +2165,21 @@ class Reclaimer:
             try:
                 if not entry['policy_matches']:
                     raise ValueError('archive policy changed since quarantine; restore and reassess')
-                if not self.apply or 'archive' not in self.config['live']:
-                    self.log('archive', path, 'would purge', size, reason, **fields)
+                if not purge:
+                    self.log('archive', path, 'would purge', size, reason + '; held bytes are not counted as freeable', **fields)
                     continue
                 protection = protect.collect(self.host)
                 if isinstance(protection, protect.Protection):
                     protection.broad_paths.update(self.rules.get('shared_roots', []))
                 blocked(protection.reason(path))
                 receipt = entry['receipt'] and rules.preservation_receipt(
-                    self.config, self.host.name, entry['source'], 'sha256')
+                    self.config, self.host.name, entry['source'], 'sha256', use_cache=False)
                 self.budget(size)
                 result = probe(self.host, 'quarantine-purge', path=path, host_name=self.host.name, id=entry['id'],
                                policy=self.quarantine_policy(), protected=self.rules.get('protected', []),
                                broad=self.broad_cwds(), bytes=size, receipt=receipt)
-                self.log('archive', path, 'purge quarantine', result['bytes'], f"Retention elapsed for {entry['source']}", **fields)
+                self.log('archive', path, 'purge quarantine', result['bytes'], f"Retention elapsed for {entry['source']}",
+                         allocated_bytes=size, **fields)
             except ValueError as exc:
                 self.log('archive', path, 'skip', size, str(exc), **fields)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -1654,13 +2220,28 @@ class Reclaimer:
             for index, path in zip(slots, largest_first):
                 paths[index] = path
         if self.host.kind != 'powershell':
-            guarded = list(dict.fromkeys(path for (operation, path, _), found in self.prefetched.items()
-                                         if operation == 'guard' and 'result' in found
-                                         and self.prefetched.get(('context', path, None)) == {'result': None}
-                                         and self.prefetched.get(('repositories', path, None)) == {'result': []}))
-            for start in range(0, len(guarded), BATCH):
-                self.check_deadline(f'while preparing, after {start} of {len(guarded)} protection checks; 0 items done')
-                self.checked.update(self.protection.batch(guarded[start:start + BATCH]))
+            guarded = {path: found['result'].get('directory', True) for (operation, path, _), found in self.prefetched.items()
+                       if operation == 'guard' and 'result' in found
+                       and self.prefetched.get(('context', path, None)) == {'result': None}
+                       and self.prefetched.get(('repositories', path, None)) == {'result': []}}
+            for recursive, size in ((False, BATCH), (True, min(PROTECTION_BATCH, BATCH))):
+                group = [path for path, directory in guarded.items() if directory == recursive]
+                share_lsof = not self.apply and size < BATCH < len(group)
+                pending = []
+                for start in range(0, len(group), size):
+                    self.check_deadline(f'while preparing, after {len(self.checked)} of {len(guarded)} protection checks; 0 items done')
+                    chunk = group[start:start + size]
+                    if share_lsof:
+                        for path, reason in self.protection.batch(chunk, open_files=False).items():
+                            if reason:
+                                self.checked[path] = reason
+                            else:
+                                pending.append(path)
+                    else:
+                        self.checked.update(self.protection.batch(chunk))
+                for start in range(0, len(pending), BATCH):
+                    self.check_deadline('while checking open archive files')
+                    self.checked.update(self.protection.batch(pending[start:start + BATCH], open_files='only'))
         try:
             for done, path in enumerate(paths):
                 self.check_deadline(f'after {done} of {len(paths)} items')
@@ -1691,9 +2272,9 @@ class Reclaimer:
                     destination_identity = receipt and probe(self.host, 'preservation', path=path, receipt=receipt)
                     ident = item_id(self.host.name, 'archive', path, info)
                     if not self.apply or 'archive' not in self.config['live']:
-                        self.log('archive', path, 'would archive and remove' if self.config.get('archive_before_delete', 'on') != 'off' else 'would remove', size,
+                        self.log('archive', path, 'would archive and remove' if self.config.get('archive_before_delete', 'on') != 'off' else 'would remove', info['freeable'],
                                  ('UNIQUE: copy to NAS and verify every file SHA-256 before removal' if self.config.get('backup_copy_check', 'on') != 'off' else 'Copy to NAS; copy check disabled') if self.config.get('archive_before_delete', 'on') != 'off' else f"Local quarantine for {self.config['quarantine_days']} days", rule=rule, idle_days=days,
-                                 category=category, id=ident, approval=gated,
+                                 category=category, id=ident, approval=gated, allocated_bytes=size, **linked_outside(info),
                                  **({'quarantine_days': self.config['quarantine_days']} if standalone else {}))
                         continue
                     if gated:
@@ -1704,14 +2285,14 @@ class Reclaimer:
                             raise ValueError(APPROVAL_STALE)
                         return checked
                     if self.limit_reached:
-                        raise ValueError(LIMIT_REACHED)
+                        raise LimitReached(size)
                     probe(self.host, 'allowed', path=path, worktree=False)
                     fresh = recheck()['bytes']
                     self.budget(fresh, reserve=False)
                     saved, manifest, security, drive = self.copy_source(path, recheck)
                     if saved:
                         self.archive_present(path, drive, saved)
-                    if receipt and rules.preservation_receipt(self.config, self.host.name, path, policy) != receipt:
+                    if receipt and rules.preservation_receipt(self.config, self.host.name, path, policy, use_cache=False) != receipt:
                         raise ValueError('preservation receipt changed before removal')
                     self.budget(max(fresh, saved.original_bytes if saved else 0))
                     quarantine = dict(days=self.config['quarantine_days'], policy=self.quarantine_policy(),
@@ -1720,20 +2301,28 @@ class Reclaimer:
                                     broad=self.broad_cwds(), exclude=exclude, manifest=manifest, security=security,
                                     keep=self.keep(saved), receipt=receipt, destination_identity=destination_identity,
                                     digest=info['digest'] if gated else None, quarantine=quarantine)
+                    recovery, fields = self.recovery(saved)
                     if standalone:
                         reason = (f"Quarantined at {removed['quarantine_path']} for {quarantine['days']} days; "
                                   f"restore with {self.restore_command(removed['restore_id'])}")
                     elif self.config.get('backup_copy_check', 'on') != 'off':
-                        reason = 'DURABLE ELSEWHERE: every file SHA-256 verified at ' + saved.archive_path
+                        reason = 'DURABLE ELSEWHERE: every file SHA-256 verified at ' + saved.archive_path + recovery
                     else:
                         reason = 'Archive copy check disabled; copy at ' + saved.archive_path
-                    self.log('archive', path, 'archive and remove' if saved else 'remove', size, reason,
-                             rule=rule, idle_days=days, category=category, **(removed if standalone else {}))
+                    self.log('archive', path, 'archive and remove' if saved else 'remove', size if standalone else info['freeable'], reason,
+                             rule=rule, idle_days=days, category=category, allocated_bytes=size, **(removed if standalone else fields))
                     if gated:
                         self.consume(ident)
                 except ValueError as exc:
-                    self.skip('archive', path, size, str(exc), rule=rule, idle_days=days, category=category)
+                    self.skip('archive', path, size, exc, rule=rule, idle_days=days, category=category)
                 except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                     self.log('archive', path, 'error', size, str(exc), rule=rule, idle_days=days, category=category)
+                finally:
+                    self.prefetched.pop(('guard', path, days), None)
+                    self.prefetched.pop(('context', path, None), None)
+                    self.prefetched.pop(('repositories', path, None), None)
+                    self.checked.pop(path, None)
         finally:
+            self.prefetched.clear()
+            self.checked.clear()
             self.size_skips()
